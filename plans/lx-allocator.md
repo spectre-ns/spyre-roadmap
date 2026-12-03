@@ -660,8 +660,8 @@ class OpFactory:
   `spyre_v1`, which uses the shared classes, so no card-specific class exists yet. The
   factory is the place one goes when a second card's op differs.
 
-**Subclass per card, or a bridge.** Either is acceptable; the choice is made when a
-second card's op is known to differ.
+**Subclass per card, or a bridge.** Both work. The bridge is the approach for more than
+one card; a subclass is enough while there is one.
 
 - **Subclass per card** (above). A card that changes an op gets a subclass of it, such
   as `MatmulNodeV2`. It is the simpler choice while few ops differ: no extra object, and
@@ -673,9 +673,9 @@ second card's op is known to differ.
   and any card-dependent behaviour (`whole_stick_factors`, `footprint`), and
   `restrictions(node)` returns `node.card.RESTRICTIONS`. A card is then one set of
   `OpCard` values, and the node hierarchy never grows with cards.
-- **When to switch.** Start with subclasses. Switch to the bridge if more than a few ops
-  differ per card, or if a card changes behaviour and not only flags, because then the
-  subclasses start to repeat each other. Either way the node's ports and IR-derived
+- **When to switch.** Start with the shared classes and no card-specific subclass, since
+  only `spyre_v1` is built. Move to the bridge when a second card is added: the
+  subclasses would otherwise grow as cards × changed ops and repeat each other. Either way the node's ports and IR-derived
   fields stay on the node type, and only what varies by card moves.
 - **What makes the switch cheap.** The factory is the only constructor and
   `restrictions(node)` the only reader of `RESTRICTIONS`, so the switch touches the
@@ -1084,7 +1084,12 @@ and either justified or fixed.
   here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
   `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
 - Add `Hardware`, `OpFactory`, `NODE_CLASSES` and the `SPYRE_V1` hardware, whose row is
-  the shared classes. Each leaf class gets `matches` and `from_ir`; Stage 1 tests them on
+  the shared classes.
+- `OpFactory`, `NODE_CLASSES` and `restrictions(node)` each carry a code comment saying
+  that the bridge pattern is the approach for more than one card: each node holds a
+  card-side `OpCard`, chosen by the factory, with its restrictions and card-dependent
+  behaviour. The comment points at "Subclass per card, or a bridge" in this plan, so
+  whoever adds a second card does not start subclassing per card. Each leaf class gets `matches` and `from_ir`; Stage 1 tests them on
   hand-made IR ops, and Stage 2 runs them on real graphs. `config.hardware` selects it and defaults
   to `SPYRE_V1`.
 - The graph layer imports no solver, and a graph holds no `Hardware`.
