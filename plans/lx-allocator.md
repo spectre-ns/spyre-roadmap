@@ -70,7 +70,7 @@ The design has three parts.
   `GraphLowering`.
   - Op nodes are joined by data edges, which carry transform steps. The graph also keeps
     the op order and the pins.
-  - Each op kind is a dataclass subclass of `OpNode` that carries its own ports and the
+  - Each kind of op is a dataclass subclass of `OpNode` that carries its own ports and the
     fields its restrictions read. Its restrictions are a frozen class attribute. A card
     whose op differs gets its own subclass, such as a V2 matmul.
 - **The hardware describes the card.** A frozen `Hardware` holds everything that differs
@@ -108,7 +108,7 @@ flowchart LR
 
 | step | done by | what selects it |
 |---|---|---|
-| build | `Builder(hardware).build(lowering)`, through `OpFactory(hardware)` | the hardware: one builder and one op factory per card |
+| build | `Builder(hardware).build(lowering)`, which makes each node with `OpFactory(hardware).make(op)` | the hardware: one builder and one op factory per card |
 | encode, solve, read back | `family_for(solver, hardware)` | the solver and the hardware |
 | check | `check_decisions(graph, hardware)` | the hardware |
 | apply | `apply(graph, lowering)` | nothing: one function |
@@ -563,22 +563,11 @@ classDiagram
         +hardware: Hardware
         +ops: OpFactory
         +build(lowering) SpyreOptimizationGraph
-        +classify(op) OpKind
     }
     class OpFactory {
         +hardware: Hardware
-        +classes: Mapping~OpKind, type~
-        +make(kind, fields) OpNode
-        +node_types() frozenset~type~
-    }
-    class OpKind {
-        <<enum>>
-        INPUT
-        POINTWISE
-        MATMUL
-        REDUCTION
-        GATHER
-        SCATTER
+        +classes: tuple~type~
+        +make(op) OpNode
     }
     class CostModel {
         +objective(graph) sympy.Expr
@@ -602,30 +591,31 @@ classDiagram
     Builder *-- OpFactory : ops
     Builder ..> GraphLowering : reads
     Builder ..> SpyreOptimizationGraph : makes
-    Builder ..> OpKind : classify
     OpFactory --> Hardware : parameterized by
-    OpFactory ..> OpNode : makes the card's class for each kind
+    OpFactory ..> OpNode : makes the card's class for each IR op
     Hardware *-- CostModel : cost_model
     Hardware ..> Rule
     Hardware ..> Optimization
     Hardware ..> PortFact : the formats it has
 ```
 
-**Two questions, answered in two places.**
+**From an IR op straight to a node type.** There is no op-kind enum between the two.
+Each leaf node class says which IR ops it represents and how to read one:
 
-- *What kind of op is this?* `Builder.classify(op)` returns an `OpKind`, with the
-  predicates codegen uses. The answer is the same on every card, because it describes
-  the op.
-- *Which class represents that kind on this card?* `OpFactory(hardware)` answers it. The
-  factory looks the card up in `NODE_CLASSES`, which starts from the shared classes and
-  overrides only the kinds the card changes:
+- `matches(op)` is a classmethod that tests an IR op with the predicates codegen uses.
+  `MatmulNode.matches` tests for a reduction in `MATMUL_REDUCTION_OPS`,
+  `GatherNode.matches` for an indirect read, `InputNode.matches` for an `InputBuffer`,
+  and so on.
+- `from_ir(op, factory)` is a classmethod that builds the node from the op: its axes,
+  layout and ports, with each port's facts masked by `factory.hardware.facts`. A
+  subclass reuses its parent's unless it adds a field.
+
+The factory holds the card's classes as a tuple, most specific first, and makes the
+first one that matches:
 
 ```python
-SHARED_NODE_CLASSES = {
-    OpKind.INPUT: InputNode, OpKind.POINTWISE: PointwiseNode,
-    OpKind.MATMUL: MatmulNode, OpKind.REDUCTION: ReductionNode,
-    OpKind.GATHER: GatherNode, OpKind.SCATTER: ScatterNode,
-}
+SHARED_NODE_CLASSES = (InputNode, GatherNode, ScatterNode, MatmulNode,
+                       ReductionNode, PointwiseNode)
 
 # Illustration only: a V2 matmul that may split an encoded K.
 @dataclass(eq=False, kw_only=True)
@@ -634,7 +624,7 @@ class MatmulNodeV2(MatmulNode):
 
 NODE_CLASSES = {
     "spyre_v1": SHARED_NODE_CLASSES,
-    "spyre_v2": SHARED_NODE_CLASSES | {OpKind.MATMUL: MatmulNodeV2},
+    "spyre_v2": replace_class(SHARED_NODE_CLASSES, MatmulNode, MatmulNodeV2),
 }
 
 class OpFactory:
@@ -642,27 +632,36 @@ class OpFactory:
         self.hardware = hardware
         self.classes = NODE_CLASSES[hardware.name]
 
-    def make(self, kind: OpKind, **fields) -> OpNode:
-        return self.classes[kind](**fields)
+    def make(self, op: ir.Operation) -> OpNode:
+        for cls in self.classes:
+            if cls.matches(op):
+                return cls.from_ir(op, self)
+        raise UnsupportedOp(op)
 ```
 
-- **A card-specific class subclasses the shared one.** `MatmulNodeV2` is a
-  `MatmulNode`, so every rule, port name and field that works on a matmul works on it.
-  A module test asserts that each card's class for a kind is a subclass of the shared
-  class for that kind.
+- **Order is the tie-break.** In Inductor's IR a matmul is a `Reduction` and a gather is
+  a `Pointwise`, so `ReductionNode.matches` and `PointwiseNode.matches` are broad and
+  come last. The tuple order is the one place that says so. An op no class matches is
+  reported, not silently made a pointwise node.
+- **A card-specific class subclasses the shared one and takes its place.**
+  `replace_class` swaps `MatmulNode` for `MatmulNodeV2` at the same position, so the
+  order is unchanged. `MatmulNodeV2` inherits `matches` and `from_ir`, and every rule,
+  port name and field that works on a matmul works on it. A module test asserts that
+  each card's tuple is the shared tuple with some classes replaced by subclasses.
 - **A card-specific class may differ in restrictions or in fields.** It overrides
-  `RESTRICTIONS` when the card lifts or adds one. It adds a field when a restriction
-  only that card has reads data the shared class does not carry.
+  `RESTRICTIONS` when the card lifts or adds one. It adds a field, and overrides
+  `from_ir` to fill it, when a restriction only that card has reads data the shared
+  class does not carry.
 - **Restrictions are read from the class only.** The encoder and `check_decisions` read
   `type(node).RESTRICTIONS`. There is no per-card waiver table: a card that differs
   says so in its own class.
 - **Whether V1 and V2 classes are needed is open.** The first implementation has only
   `spyre_v1`, which uses the shared classes, so no card-specific class exists yet. The
-  factory is the place one goes when a second card's op differs; until then it is a
-  one-row table.
+  factory is the place one goes when a second card's op differs.
 - **The factory is the only constructor.** The builder never calls a node class
-  directly, and a test that builds a graph by hand uses `OpFactory(hardware).make`, so
-  a node's class always matches the card its graph was built for.
+  directly, so a node's class always matches the card its graph was built for. A test
+  that builds a graph by hand, with no IR, constructs leaf classes directly and passes
+  no factory.
 
 The rest of a card is data. A second card that shares most of the first card's rules is
 derived from it, so the shared part is defined once and the differences are visible in
@@ -691,7 +690,7 @@ HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
   value to the builder, the family and `check_decisions`. Nothing else looks one up, so
   the solve and the check cannot see different cards.
 - **A new card is one `Hardware` value and one `NODE_CLASSES` row**, plus a cost model
-  if its numbers differ and a node class for each kind whose op differs.
+  if its numbers differ and a node subclass for each op that differs.
 - **Steps stay a table.** If a card's step footprints or constants differ, a step table
   in `Hardware` follows the same pattern. It is not built until a card needs it.
 
@@ -998,7 +997,7 @@ Data edges carry no restrictions.
 |---|---|
 | Entry point | `plan_allocation(lowering: GraphLowering) -> GraphLowering`. It builds the SOG, solves, checks and applies, and returns the same `GraphLowering`, planned. Only the builder reads the `GraphLowering` and only `apply` writes it. Planning directly on the `GraphLowering` was considered and rejected; see "Alternative considered". |
 | Hardware | One frozen `Hardware` per accelerator card: sizes, formats, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
-| Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It classifies each op into an `OpKind`, the same on every card, and makes the node through its `OpFactory(hardware)`, which maps each kind to that card's node class. A card-specific class (a V2 matmul, say) subclasses the shared one. The first implementation has one card and only the shared classes. |
+| Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It makes each node with `OpFactory(hardware).make(op)`, which goes straight from the IR op to a node class: it tries the card's classes, most specific first, and makes the first whose `matches(op)` holds through its `from_ir`. There is no op-kind enum. A card-specific class (a V2 matmul, say) subclasses the shared one and takes its place in the card's tuple. The first implementation has one card and only the shared classes. |
 | Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
 | Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
 | Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives (its stick) is a `STICK` pin. |
@@ -1060,13 +1059,14 @@ and either justified or fixed.
   `PinKind` and `StepKind` with the `STEP_KINDS` table, and `PortFact`. `TileSpec` moves
   here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
   `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
-- Add `Hardware`, `OpKind`, `OpFactory`, `NODE_CLASSES` and the `SPYRE_V1` hardware,
-  whose row maps every kind to a shared class. `config.hardware` selects it and defaults
+- Add `Hardware`, `OpFactory`, `NODE_CLASSES` and the `SPYRE_V1` hardware, whose row is
+  the shared classes. Each leaf class gets `matches` and `from_ir`; Stage 1 tests them on
+  hand-made IR ops, and Stage 2 runs them on real graphs. `config.hardware` selects it and defaults
   to `SPYRE_V1`.
 - The graph layer imports no solver, and a graph holds no `Hardware`.
-- Unit tests cover: the factory makes each card's class for each kind, each such class
-  subclasses the shared one, a test card whose row overrides one kind changes only that
-  kind, typed ports and `in_ports()`, a carry update
+- Unit tests cover: each IR op shape maps to the intended class, an op no class matches
+  is reported, each card's tuple is the shared one with subclasses swapped in, a test
+  card that swaps one class changes only the nodes of that class, typed ports and `in_ports()`, a carry update
   with no layout, `graph.data_edges` in topological order, lifetimes, an edge's read
   layout after its steps, a pin assigning its subject's field, and pins by kind and
   source.
@@ -1074,9 +1074,9 @@ and either justified or fixed.
 **Stage 2. Builder.**
 - `Builder(hardware).build(lowering)` makes one node per leaf op of the
   `GraphLowering`, reading the flat view of `graph.operations` so a `LoopNode`'s body
-  ops become nodes with a `loop_path`. `classify` picks each op's `OpKind` with the same
-  predicates codegen uses, `OpFactory(hardware).make` makes the node, and the nodes stay
-  in op order. It calls the helpers the passes call and
+  ops become nodes with a `loop_path`. `OpFactory(hardware).make(op)` picks each op's node class
+  with the same predicates codegen uses and builds the node, and the nodes stay in op
+  order. It calls the helpers the passes call and
   re-implements none.
 - A `MutationLayoutSHOULDREMOVE` op that is a declared loop-carry update becomes a node
   with no layout and `writes_into` set. Any other mutation stays out of LX, as today.
