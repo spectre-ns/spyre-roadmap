@@ -71,12 +71,15 @@ The design has three parts.
   - Op nodes are joined by data edges, which carry transform steps. The graph also keeps
     the op order and the pins.
   - Each op kind is a dataclass subclass of `OpNode` that carries its own ports and the
-    fields its restrictions read. Its restrictions are a frozen class attribute.
+    fields its restrictions read. Its restrictions are a frozen class attribute. A card
+    whose op differs gets its own subclass, such as a V2 matmul.
 - **The hardware describes the card.** A frozen `Hardware` holds everything that differs
-  between accelerator cards: the sizes, the formats, the restrictions the card lifts, the
-  rules that vary by card, the steps the card can perform, the optimizations the solve
-  may use, and the cost model. It is chosen from config and handed to the builder, the
-  family and the check. The graph does not hold it.
+  between accelerator cards: the sizes, the formats, the rules that vary by card, the
+  steps the card can perform, the optimizations the solve may use, and the cost model.
+  It is chosen from config and handed to the builder, the family and the check. The
+  graph does not hold it.
+- **The builder makes nodes through an op factory.** The builder owns an `OpFactory`
+  parameterized by the hardware, so each op becomes the node class for that card.
 - **A family encodes and solves.** One object per solver family, made for one hardware:
   - it applies the rules at every level (op, edge, op-op and graph);
   - it records the boxes to place and consumes the cost model;
@@ -105,7 +108,7 @@ flowchart LR
 
 | step | done by | what selects it |
 |---|---|---|
-| build | `builder_for(hardware).build(lowering)` | the hardware: one builder per card |
+| build | `Builder(hardware).build(lowering)`, through `OpFactory(hardware)` | the hardware: one builder and one op factory per card |
 | encode, solve, read back | `family_for(solver, hardware)` | the solver and the hardware |
 | check | `check_decisions(graph, hardware)` | the hardware |
 | apply | `apply(graph, lowering)` | nothing: one function |
@@ -123,7 +126,7 @@ where it calls `scratchpad_planning` today:
 ```python
 def plan_allocation(lowering: GraphLowering) -> GraphLowering:
     hardware = HARDWARE[config.hardware]
-    graph = builder_for(hardware).build(lowering)
+    graph = Builder(hardware).build(lowering)
     optimize(graph, hardware,
              family_for(config.layout_solver, hardware),
              family_for(config.fallback_solver, hardware),
@@ -529,12 +532,15 @@ it, and the port's axis map turns the tensor dims it names into the op's loop ax
 `QFP8WT` on a weight restricts both the op that writes it (its out port) and the matmul
 that reads it (port `y`), and no node type mentions QFP8WT.
 
-#### Hardware and builder
+#### Hardware, builder and op factory
 
 A `Hardware` is one accelerator card: everything about the card that the plan depends
-on. It is what earlier drafts called the target. A node type's fields, ports and
-restrictions are the same on every card, because they describe the op. What a card
-changes is configuration: its sizes, its formats, and the restrictions it lifts.
+on. It is what earlier drafts called the target. It is plain data: sizes, formats,
+rules, steps, optimizations and a cost model.
+
+The builder turns a `GraphLowering` into a SOG for one card. It owns an `OpFactory`
+parameterized by that card, and every node it makes comes from the factory, so the
+right node classes are produced for the card.
 
 ```mermaid
 classDiagram
@@ -548,7 +554,6 @@ classDiagram
         +alignment: int
         +stick_bytes: int
         +facts: PortFact
-        +waived: Mapping~type, Restriction~
         +rules: Rule
         +steps: frozenset~StepKind~
         +optimizations: Optimization
@@ -556,15 +561,29 @@ classDiagram
     }
     class Builder {
         +hardware: Hardware
+        +ops: OpFactory
         +build(lowering) SpyreOptimizationGraph
+        +classify(op) OpKind
+    }
+    class OpFactory {
+        +hardware: Hardware
+        +classes: Mapping~OpKind, type~
+        +make(kind, fields) OpNode
+        +node_types() frozenset~type~
+    }
+    class OpKind {
+        <<enum>>
+        INPUT
+        POINTWISE
+        MATMUL
+        REDUCTION
+        GATHER
+        SCATTER
     }
     class CostModel {
         +objective(graph) sympy.Expr
         +spill_cost(node) int
         +cut_traffic(node) list~sympy.Expr~
-    }
-    class Restriction {
-        <<Flag>>
     }
     class Rule {
         <<Flag>>
@@ -575,57 +594,104 @@ classDiagram
     class PortFact {
         <<Flag>>
     }
+    class OpNode
     class SpyreOptimizationGraph
     class GraphLowering
 
     Builder --> Hardware : made for
+    Builder *-- OpFactory : ops
     Builder ..> GraphLowering : reads
     Builder ..> SpyreOptimizationGraph : makes
+    Builder ..> OpKind : classify
+    OpFactory --> Hardware : parameterized by
+    OpFactory ..> OpNode : makes the card's class for each kind
     Hardware *-- CostModel : cost_model
     Hardware ..> Rule
     Hardware ..> Optimization
     Hardware ..> PortFact : the formats it has
-    Hardware ..> Restriction : the ones it waives
 ```
 
-A second card that shares most of the first card's rules is derived from it, so the
-shared part is defined once and the differences are visible in one place:
+**Two questions, answered in two places.**
+
+- *What kind of op is this?* `Builder.classify(op)` returns an `OpKind`, with the
+  predicates codegen uses. The answer is the same on every card, because it describes
+  the op.
+- *Which class represents that kind on this card?* `OpFactory(hardware)` answers it. The
+  factory looks the card up in `NODE_CLASSES`, which starts from the shared classes and
+  overrides only the kinds the card changes:
+
+```python
+SHARED_NODE_CLASSES = {
+    OpKind.INPUT: InputNode, OpKind.POINTWISE: PointwiseNode,
+    OpKind.MATMUL: MatmulNode, OpKind.REDUCTION: ReductionNode,
+    OpKind.GATHER: GatherNode, OpKind.SCATTER: ScatterNode,
+}
+
+# Illustration only: a V2 matmul that may split an encoded K.
+@dataclass(eq=False, kw_only=True)
+class MatmulNodeV2(MatmulNode):
+    RESTRICTIONS = MatmulNode.RESTRICTIONS & ~Restriction.ENCODED_K_UNSPLIT
+
+NODE_CLASSES = {
+    "spyre_v1": SHARED_NODE_CLASSES,
+    "spyre_v2": SHARED_NODE_CLASSES | {OpKind.MATMUL: MatmulNodeV2},
+}
+
+class OpFactory:
+    def __init__(self, hardware: Hardware):
+        self.hardware = hardware
+        self.classes = NODE_CLASSES[hardware.name]
+
+    def make(self, kind: OpKind, **fields) -> OpNode:
+        return self.classes[kind](**fields)
+```
+
+- **A card-specific class subclasses the shared one.** `MatmulNodeV2` is a
+  `MatmulNode`, so every rule, port name and field that works on a matmul works on it.
+  A module test asserts that each card's class for a kind is a subclass of the shared
+  class for that kind.
+- **A card-specific class may differ in restrictions or in fields.** It overrides
+  `RESTRICTIONS` when the card lifts or adds one. It adds a field when a restriction
+  only that card has reads data the shared class does not carry.
+- **Restrictions are read from the class only.** The encoder and `check_decisions` read
+  `type(node).RESTRICTIONS`. There is no per-card waiver table: a card that differs
+  says so in its own class.
+- **Whether V1 and V2 classes are needed is open.** The first implementation has only
+  `spyre_v1`, which uses the shared classes, so no card-specific class exists yet. The
+  factory is the place one goes when a second card's op differs; until then it is a
+  one-row table.
+- **The factory is the only constructor.** The builder never calls a node class
+  directly, and a test that builds a graph by hand uses `OpFactory(hardware).make`, so
+  a node's class always matches the card its graph was built for.
+
+The rest of a card is data. A second card that shares most of the first card's rules is
+derived from it, so the shared part is defined once and the differences are visible in
+one place:
 
 ```python
 SPYRE_V1 = Hardware(name="spyre_v1", cores=SPYRE_CORES, lx_bytes=SPYRE_LX_BYTES,
                     alignment=SPYRE_ALIGNMENT, stick_bytes=SPYRE_STICK_BYTES,
-                    facts=~PortFact.NONE, waived={}, rules=~Rule.NONE,
+                    facts=~PortFact.NONE, rules=~Rule.NONE,
                     steps=frozenset({StepKind.COPY_OUT, StepKind.RESTICKIFY,
                                      StepKind.RELAYOUT}),
                     optimizations=~Optimization.NONE, cost_model=SpyreCostModel())
 
-# Illustration only: a card whose matmul may split an encoded K and that can transpose.
-SPYRE_V2 = replace(
-    SPYRE_V1,
-    name="spyre_v2",
-    waived={MatmulNode: Restriction.ENCODED_K_UNSPLIT},
-    steps=SPYRE_V1.steps | {StepKind.TRANSPOSE},
-)
+# Illustration only: a card that can transpose. Its matmul class is MatmulNodeV2.
+SPYRE_V2 = replace(SPYRE_V1, name="spyre_v2",
+                   steps=SPYRE_V1.steps | {StepKind.TRANSPOSE})
 
 HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
 ```
 
 - **Chosen from config.** `config.hardware` names an entry in `HARDWARE`, so the card is
   in the FX graph cache key and never comes from the environment at solve time.
-- **The builder comes from a factory.** `builder_for(hardware)` returns a `Builder` made
-  for that card. It picks each op's node type with the predicates codegen uses,
-  constructs the node directly, and masks the port facts it derives with
-  `hardware.facts`. There is no op factory object between the builder and the node
-  classes.
-- **Restrictions are the node type's; a card can only lift one.**
-  `restrictions(node, hardware)` is `type(node).RESTRICTIONS` without
-  `hardware.waived.get(type(node))`. The encoder and `check_decisions` both call it, so
-  neither reads a restriction from a node instance. A restriction that only a new card
-  needs is added to the node type and waived on the cards that lack it.
+- **The builder masks facts by card.** It masks the port facts it derives with
+  `hardware.facts`, so a card that lacks a format never derives its fact.
 - **One `Hardware` per compile, passed explicitly.** `plan_allocation` hands the same
   value to the builder, the family and `check_decisions`. Nothing else looks one up, so
   the solve and the check cannot see different cards.
-- **A new card is one `Hardware` value**, plus a cost model if its numbers differ.
+- **A new card is one `Hardware` value and one `NODE_CLASSES` row**, plus a cost model
+  if its numbers differ and a node class for each kind whose op differs.
 - **Steps stay a table.** If a card's step footprints or constants differ, a step table
   in `Hardware` follows the same pattern. It is not built until a card needs it.
 
@@ -790,7 +856,7 @@ sequenceDiagram
     participant C as CostModel
     participant IR as GraphLowering
 
-    P->>G: builder_for(hardware).build(lowering): nodes, edges, pins
+    P->>G: Builder(hardware).build(lowering): nodes through OpFactory(hardware), edges, pins
     P->>F: encode(graph), family from config and hardware
     F->>F: op level: table, residency rules, sticks, each node's flags
     F->>F: edge and op-op level: restickify, relayout, copy-out, cuts, in-place overwrite
@@ -857,7 +923,7 @@ class Optimization(Flag):
     COARSE_TILING = auto()   # coarse tiles and their nests
 ```
 
-Each node type's `RESTRICTIONS`, and the fields they read:
+Each shared node type's `RESTRICTIONS`, and the fields they read:
 
 | node type | restrictions | fields the restrictions read |
 |---|---|---|
@@ -871,10 +937,10 @@ An `InputNode` is not a `ComputeNode` and has no restrictions.
 
 - **Flags are a class attribute of the node type.** No node instance holds
   restrictions, so two matmuls in one graph cannot disagree. The encoder and
-  `check_decisions` read them through `restrictions(node, hardware)`, which removes the
-  flags the card waives. A test changes flags with a derived hardware, for example
-  `replace(SPYRE_V1, waived={ReductionNode: Restriction.PADDED_REDUCTION_UNSPLIT})`, so
-  `encode` and `check_decisions` take no override argument.
+  `check_decisions` read `type(node).RESTRICTIONS`. A card whose op has other flags has
+  its own class, made by its op factory. A test changes flags the same way: it defines a
+  subclass and builds through a factory whose table maps the kind to it, so `encode` and
+  `check_decisions` take no override argument.
 - **A flag only names a rule.** Two functions turn a flag into data from the node's
   facts and the fields its node type adds:
   - `splits_while_stuck(node, flag)` gives split domains that apply while something is
@@ -895,13 +961,14 @@ An `InputNode` is not a `ComputeNode` and has no restrictions.
   axis outside `hardware.optimizations` (narrowed further by config, as coarse
   tiling is today), and `check_decisions` rejects a plan that uses it anyway.
 - **Coverage is checked at config time.** `coverage(family, hardware)` reports every
-  restriction (across all node types, less the waived ones), rule, step kind and
-  optimization the card uses that the family's `ENCODES`, `RULES`, `STEPS` or
+  restriction (across the node classes the card's op factory makes), rule, step kind
+  and optimization the card uses that the family's `ENCODES`, `RULES`, `STEPS` or
   `OPTIMIZATIONS` lacks. Tests run over every (family, hardware) pair, and a gap is an
   explicit skip.
 - **A new flag needs three things:** its data (a new field on the node types it applies
   to, if the existing ones don't hold it), an encoding in each family that serves a card
-  using it, and a check. Cards without the flag waive it.
+  using it, and a check. Cards without the flag never see it: their classes do not
+  carry it.
 
 **Always-on rules** hold on every card, so they are not flags. The `ALWAYS` list names
 the check functions; the encoder always applies them and `check_decisions` always checks
@@ -930,9 +997,9 @@ Data edges carry no restrictions.
 | topic | decision |
 |---|---|
 | Entry point | `plan_allocation(lowering: GraphLowering) -> GraphLowering`. It builds the SOG, solves, checks and applies, and returns the same `GraphLowering`, planned. Only the builder reads the `GraphLowering` and only `apply` writes it. Planning directly on the `GraphLowering` was considered and rejected; see "Alternative considered". |
-| Hardware | One frozen `Hardware` per accelerator card: sizes, formats, waived restrictions, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
-| Builder | `builder_for(hardware)` returns the `Builder` for a card, and `build(lowering)` returns the SOG. It constructs node classes directly; there is no op factory. |
-| Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute; a card lifts one through `hardware.waived`, so a card's differences live in configuration, not in new node classes. |
+| Hardware | One frozen `Hardware` per accelerator card: sizes, formats, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
+| Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It classifies each op into an `OpKind`, the same on every card, and makes the node through its `OpFactory(hardware)`, which maps each kind to that card's node class. A card-specific class (a V2 matmul, say) subclasses the shared one. The first implementation has one card and only the shared classes. |
+| Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
 | Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
 | Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives (its stick) is a `STICK` pin. |
 | Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the leaf node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules and pins name ports, never operand indices. |
@@ -993,20 +1060,23 @@ and either justified or fixed.
   `PinKind` and `StepKind` with the `STEP_KINDS` table, and `PortFact`. `TileSpec` moves
   here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
   `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
-- Add `Hardware`, `restrictions(node, hardware)` and the `SPYRE_V1` hardware.
-  `config.hardware` selects it and defaults to `SPYRE_V1`.
+- Add `Hardware`, `OpKind`, `OpFactory`, `NODE_CLASSES` and the `SPYRE_V1` hardware,
+  whose row maps every kind to a shared class. `config.hardware` selects it and defaults
+  to `SPYRE_V1`.
 - The graph layer imports no solver, and a graph holds no `Hardware`.
-- Unit tests cover: a node type's flags less the ones a hardware waives, a derived
-  hardware changes only what it names, typed ports and `in_ports()`, a carry update
+- Unit tests cover: the factory makes each card's class for each kind, each such class
+  subclasses the shared one, a test card whose row overrides one kind changes only that
+  kind, typed ports and `in_ports()`, a carry update
   with no layout, `graph.data_edges` in topological order, lifetimes, an edge's read
   layout after its steps, a pin assigning its subject's field, and pins by kind and
   source.
 
 **Stage 2. Builder.**
-- `builder_for(hardware).build(lowering)` makes one node per leaf op of the
+- `Builder(hardware).build(lowering)` makes one node per leaf op of the
   `GraphLowering`, reading the flat view of `graph.operations` so a `LoopNode`'s body
-  ops become nodes with a `loop_path`. It chooses the node type with the same predicates
-  codegen uses and keeps the nodes in op order. It calls the helpers the passes call and
+  ops become nodes with a `loop_path`. `classify` picks each op's `OpKind` with the same
+  predicates codegen uses, `OpFactory(hardware).make` makes the node, and the nodes stay
+  in op order. It calls the helpers the passes call and
   re-implements none.
 - A `MutationLayoutSHOULDREMOVE` op that is a declared loop-carry update becomes a node
   with no layout and `writes_into` set. Any other mutation stays out of LX, as today.
@@ -1039,7 +1109,7 @@ and either justified or fixed.
 - They take over these rules from today's code:
   - `work_division_constraints.py`: `coordinate_mask_blocked_vars` becomes
     `PADDED_REDUCTION_UNSPLIT`, and each other op-specific constraint function becomes
-    a flag in the configs of the node types it applies to, with its data taken from the
+    a flag in the `RESTRICTIONS` of the node types it applies to, with its data taken from the
     node's facts.
     Examples are the qfp8wt K split domain, `plain_reduction_k_split_domains` and
     `reduction_window_blocked_vars`;
