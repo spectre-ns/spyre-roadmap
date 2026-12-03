@@ -652,12 +652,34 @@ class OpFactory:
   `RESTRICTIONS` when the card lifts or adds one. It adds a field, and overrides
   `from_ir` to fill it, when a restriction only that card has reads data the shared
   class does not carry.
-- **Restrictions are read from the class only.** The encoder and `check_decisions` read
-  `type(node).RESTRICTIONS`. There is no per-card waiver table: a card that differs
-  says so in its own class.
+- **Restrictions are read through one function.** The encoder and `check_decisions`
+  call `restrictions(node)`, which today returns `type(node).RESTRICTIONS`. There is no
+  per-card waiver table: a card that differs says so in its own class. Nothing else
+  reads `RESTRICTIONS`, so the bridge below changes only this function.
 - **Whether V1 and V2 classes are needed is open.** The first implementation has only
   `spyre_v1`, which uses the shared classes, so no card-specific class exists yet. The
   factory is the place one goes when a second card's op differs.
+
+**Subclass per card, or a bridge.** Either is acceptable; the choice is made when a
+second card's op is known to differ.
+
+- **Subclass per card** (above). A card that changes an op gets a subclass of it, such
+  as `MatmulNodeV2`. It is the simpler choice while few ops differ: no extra object, and
+  the class says everything about the node. Its cost is one class per op per card that
+  differs, so it grows as cards × changed ops.
+- **Bridge.** The node types stay the same on every card. Each node holds a reference
+  to a frozen card-side object for its type, `node.card: OpCard`, that the factory picks
+  from the hardware, for example `SPYRE_V2_MATMUL`. The `OpCard` holds `RESTRICTIONS`
+  and any card-dependent behaviour (`whole_stick_factors`, `footprint`), and
+  `restrictions(node)` returns `node.card.RESTRICTIONS`. A card is then one set of
+  `OpCard` values, and the node hierarchy never grows with cards.
+- **When to switch.** Start with subclasses. Switch to the bridge if more than a few ops
+  differ per card, or if a card changes behaviour and not only flags, because then the
+  subclasses start to repeat each other. Either way the node's ports and IR-derived
+  fields stay on the node type, and only what varies by card moves.
+- **What makes the switch cheap.** The factory is the only constructor and
+  `restrictions(node)` the only reader of `RESTRICTIONS`, so the switch touches the
+  factory, that function and the card-dependent methods, and no rule.
 - **The factory is the only constructor.** The builder never calls a node class
   directly, so a node's class always matches the card its graph was built for. A test
   that builds a graph by hand, with no IR, constructs leaf classes directly and passes
@@ -936,8 +958,9 @@ An `InputNode` is not a `ComputeNode` and has no restrictions.
 
 - **Flags are a class attribute of the node type.** No node instance holds
   restrictions, so two matmuls in one graph cannot disagree. The encoder and
-  `check_decisions` read `type(node).RESTRICTIONS`. A card whose op has other flags has
-  its own class, made by its op factory. A test changes flags the same way: it defines a
+  `check_decisions` read them through `restrictions(node)`. A card whose op has other
+  flags has its own class, made by its op factory (or, with the bridge, its own
+  `OpCard`). A test changes flags the same way: it defines a
   subclass and builds through a factory whose table maps the kind to it, so `encode` and
   `check_decisions` take no override argument.
 - **A flag only names a rule.** Two functions turn a flag into data from the node's
