@@ -9,7 +9,7 @@ optimizer. The optimizer runs in five steps:
 2. encode every restriction into one model;
 3. solve the model with one solver family;
 4. check the decoded plan without a solver;
-5. commit the plan.
+5. apply the plan to the `GraphLowering`.
 
 That one solve decides work division, sticks, restickify, relayout, copy-out, LX prefetch,
 in-place overwrite, coarse tiling and LX placement.
@@ -22,49 +22,193 @@ plan is done:
 - each rule exists once;
 - one solver family encodes and solves the problem;
 - a single solver-free check judges every plan, however it was produced;
-- a new accelerator card is a configuration, not new classes.
+- a new accelerator card is a configuration, not new classes;
+- the optimizer takes a `GraphLowering` and returns it planned.
+
+## Where each decision is made today
+
+Read from torch-spyre `main` at `2f4e8b5a` (2026-12-02). The pre-scheduling pipeline is
+`CustomPreSchedulingPasses` in `passes.py`. Every pass takes the `GraphLowering` and
+changes it in place.
+
+| decision | made today by | relative to the solve |
+|---|---|---|
+| Sticks | `propagate_spyre_tensor_layouts`, then `optimize_restickify_locations`, `reorder_nonstick_dims` and `finalize_layouts`. `op_spec_validation` checks the result again at codegen. | before |
+| Restickify | `insert_restickify` and its padding passes insert the ops. `elide_proven_read_copies` removes the read copies the final plan proves unnecessary. | before; the elision runs after |
+| Work division | With a joint solve (`solve_decides_work_division`), `defer_work_division` leaves every pointwise and reduction op undivided, the solve chooses, and `commit_divisions` writes the result. Otherwise `cost_model_matmul_division` and `work_distribution` divide up front. `plan_sharded_hbm` and the span floors fix some splits first in both cases. | in it, or before |
+| Coarse tiling | Three sources. User loops: `for_each_tile`, spliced by `splice_while_loops` into `LoopNode`s before stickification. Span-overflow tiling: `_maybe_coarse_tile_span_overflow`, after stickification. Tilings the solve picks under `auto_coarse_tiling` (`_tiling_candidates`), applied after the solve by `scratchpad/coarse_tiling.apply_tilings`. | before, or in it |
+| Relayout | `anchor_lx_relayout_ownership` collects the `LXRelayoutPlan`s and the solve chooses among them (`_cd_parent_relayouts`, `RelayoutCopyBuffer`). | in it |
+| Copy-out | The solve, priced by `_cut_traffic_terms`. | in it |
+| LX prefetch | `_eligible_clone_inputs` names the inputs and the solve picks residency and view. `_hoisted_input_clone_entry` moves a clone ahead of its loop. | in it |
+| LX deferred write | Output clones; `validated_drain_plans` (a loop carry kept in LX and drained to HBM once, after its loop); `_stage_collective_outputs` (a matmul result staged in spare LX). | before and after, never in it |
+| In-place overwrite | `_determine_in_place`, and `_determine_in_place_division_invariant` in the joint solve. A loop-carry update is made in place by `apply_loop_carries`, before stickification. | in it; carries before |
+| LX placement | The solve. `_push_allocation` and `commit_lx_views` write it. | in it |
+
+Four things differ from what earlier text of this plan assumed, and the sections below
+now follow the code:
+
+- **Work division is already the solve's.** With a joint solve an op reaches planning
+  undivided, so the builder pins only the splits something fixed before the solve.
+- **Loops are in the graph.** A `for_each_tile` loop is a `LoopNode` in
+  `graph.operations` with its body nested in it. Its carries are in-place writes and
+  its drains are planned by the allocator. The plan no longer treats loops as opaque.
+- **`is_output_stick_aligned_for_entry` is gone.** `indirect_forbidden_split_syms`
+  keeps a partial-last-stick entry dim unsplit for gathers and scatters alike, with no
+  exception for a padded gather output.
+- **`collect_work_division_constraints` runs sixteen constraint functions**, eight more
+  than Stage 3 named.
+
+The three places a stick rule can live (`propagate_layouts`, `optimize_restickify` and
+`op_spec_validation`) are unchanged, and so are the solver classes Stage 13 deletes.
 
 ## Design
 
 The design has three parts.
 
-- **The graph holds no solver types.** It is plain data, so a family can encode it, it can
-  be annealed, and it can be tested without a solver.
+- **The graph holds no solver types and no card.** It is plain data, so a family can
+  encode it, it can be annealed, and it can be tested without a solver, a device or a
+  `GraphLowering`.
   - Op nodes are joined by data edges, which carry transform steps. The graph also keeps
     the op order and the pins.
-  - Each op kind is a dataclass subclass of `OpNode` that carries the fields its
-    restrictions read. The target's op factory sets each node's `Restriction` flags and
-    allowed port facts when the builder makes it.
-- **The target describes the card.** A frozen `Target` holds everything that differs
-  between accelerator cards: the op factory, the sizes, the rules that vary by card, the
-  steps the card can perform, the optimizations the solve may use, and the cost model. It
-  is chosen from config, and the graph keeps it.
-- **A family encodes and solves.** One object per solver family:
+  - Each op kind is a dataclass subclass of `OpNode` that carries its own ports and the
+    fields its restrictions read. Its restrictions are a frozen class attribute.
+- **The hardware describes the card.** A frozen `Hardware` holds everything that differs
+  between accelerator cards: the sizes, the formats, the restrictions the card lifts, the
+  rules that vary by card, the steps the card can perform, the optimizations the solve
+  may use, and the cost model. It is chosen from config and handed to the builder, the
+  family and the check. The graph does not hold it.
+- **A family encodes and solves.** One object per solver family, made for one hardware:
   - it applies the rules at every level (op, edge, op-op and graph);
   - it records the boxes to place and consumes the cost model;
   - it solves the model and reads the plan back onto the graph.
 
-Plain data is a dataclass. Node types subclass `OpNode`, because a restriction may need
-data fields only its op carries, such as a matmul's `k` and `n`. A kind that differs from
-another only in constants, such as a step kind, is an enum value with a row in a table.
-Behaviour lives in functions and in the families.
+Plain data is a dataclass. Node types subclass `OpNode`, because their ports differ and a
+restriction may need data fields only its op carries, such as a matmul's `k` and `n`. A
+kind that differs from another only in constants, such as a step kind or a pin kind, is
+an enum value with a row in a table. Behaviour lives in functions and in the families.
+
+### Pipeline
+
+The optimizer takes a `GraphLowering` and returns it planned. The
+`SpyreOptimizationGraph` (SOG) exists only between the two, and no step but the first
+and the last touches the `GraphLowering`.
+
+```mermaid
+flowchart LR
+    L1["GraphLowering"] -->|"Builder.build"| G1["SOG"]
+    G1 -->|"Family.encode"| E["Encoding"]
+    E -->|"Family.solve"| S["Solution"]
+    S -->|"Family.read_back"| G2["SOG, solved"]
+    G2 -->|"check_decisions"| G3["SOG, checked"]
+    G3 -->|"apply"| L2["GraphLowering, planned"]
+```
+
+| step | done by | what selects it |
+|---|---|---|
+| build | `builder_for(hardware).build(lowering)` | the hardware: one builder per card |
+| encode, solve, read back | `family_for(solver, hardware)` | the solver and the hardware |
+| check | `check_decisions(graph, hardware)` | the hardware |
+| apply | `apply(graph, lowering)` | nothing: one function |
+
+With two cards (`SPYRE_V1`, `SPYRE_V2`) and two solver families (CP-SAT through OR-Tools,
+and SA) there are two builders and four ways to encode and solve. The SOG type is the
+same in all of them.
 
 ### Entry point
 
-There is no optimizer class. One function runs the five steps:
+There is no optimizer class. One function runs the five steps. It has the signature of
+every pre-scheduling pass plus a return value, so `_maybe_scratchpad_planning` calls it
+where it calls `scratchpad_planning` today:
 
 ```python
-def plan_allocation(ir, config) -> SpyreOptimizationGraph:
-    target = TARGETS[config.target]
-    graph = build_graph(ir, target)
-    optimize(graph, FAMILIES[config.layout_solver], FAMILIES[config.fallback_solver],
-             SolveSettings.from_config(config))
-    commit(graph)
-    return graph
+def plan_allocation(lowering: GraphLowering) -> GraphLowering:
+    hardware = HARDWARE[config.hardware]
+    graph = builder_for(hardware).build(lowering)
+    optimize(graph, hardware,
+             family_for(config.layout_solver, hardware),
+             family_for(config.fallback_solver, hardware),
+             SolveSettings.from_config())
+    return apply(graph, lowering)
 ```
 
-`SolveSettings` is a dataclass holding the time limit, the workers and opt-in
-determinism.
+- `config` is torch-spyre's config module, as in every other pass, so it is not an
+  argument.
+- `apply` changes the `GraphLowering` in place and returns the same object. "Planned"
+  means what the allocator leaves behind today: the inserted step ops, each op's work
+  division, and each `FixedTiledLayout`'s `allocation` and `lx_view`.
+- When the model is proven infeasible, `apply` gets a graph with no plan and returns the
+  `GraphLowering` unchanged.
+- `SolveSettings` is a dataclass holding the time limit, the workers and opt-in
+  determinism.
+
+### Alternative considered: planning directly on the `GraphLowering`
+
+The alternative has no SOG. The encoder reads `graph.operations` and writes its decisions
+onto the ops, as `ScratchpadAllocator` does today. This is the case for it, argued as its
+advocate would, and then the reply.
+
+**The case for it.**
+
+1. **The SOG is a second IR, and second IRs drift.** Every fact the builder copies has its
+   source of truth on the `GraphLowering`: reads and index expressions, layouts, loop
+   membership, carry records, drain plans. Many passes run between stickification and
+   planning (more than fifteen today), and they change often. `defer_work_division`,
+   `apply_loop_carries` and `plan_sharded_hbm` all postdate the commit this plan was
+   first written against, and each one would have needed a builder change. A builder that misses one plans a program that no longer exists,
+   and nothing fails. Code that reads the `GraphLowering` sees each change for free.
+2. **The SOG does not remove the hard half.** Every decision still has to land on the
+   `GraphLowering`: inserted ops, `iteration_space_ownership`, `layout.allocation`,
+   `layout.lx_view`, tilings that add ops after the solve. That is `_push_allocation`,
+   `commit_divisions`, `commit_lx_views`, `apply_tilings` and `GraphEditor` today, and
+   `apply` must do all of it again from a different source, with a name lookup on every
+   node. The direct approach writes each decision where codegen reads it.
+3. **The rules are already written against `ComputedBuffer`.**
+   `collect_work_division_constraints` runs sixteen functions over the op, and
+   `indirect_forbidden_split_syms`, `overlapping_coordinate_extents` and the residency
+   checks read the op too. Porting them to `OpNode` fields is a rewrite with parity risk
+   in every one. "Each rule exists once" needs the duplicates deleted, not a new graph.
+4. **It is a smaller plan.** Stages 1 and 2 disappear, and so does the builder's test
+   surface. Pins become attributes on ops, as `_spyre_deferred_work_division` is today.
+5. **Stage 11 gets harder with a copy.** Once the solve picks sticks, port facts and
+   read layouts depend on the solve's own choices. The SOG then has to re-derive what
+   `propagate_layouts` computes, or call back into it.
+
+**The reply.**
+
+1. **The direct approach has an intermediate form too; it just has no name.**
+   `CoreDivisionBuffer`, `LifetimeBoundBuffer`, `_DivisionMap`, `ResidencyEdge`,
+   `TensorDep`, `DivisionConfig` and the SA relations are all built from the
+   `GraphLowering` before each solve, inside a 5,900-line `allocator.py`, and each solver
+   builds its own subset. An annealer cannot mutate a `GraphLowering` per move and a CP
+   model cannot hold one, so some copy is unavoidable. The choice is one typed copy or
+   several untyped ones.
+2. **The `GraphLowering` stays untouched until a plan is checked.** `scratchpad_planning`
+   depends today on a failed solve leaving the graph unchanged, so the greedy re-plan can
+   run. With the SOG that holds by construction: only `apply` writes.
+3. **A solver-free check needs a plan it can read without the solver.** Decisions written
+   onto ops are judged by whoever wrote them. Decisions on the SOG are judged the same way
+   whichever family produced them, and tests build a graph by hand with no torch graph.
+4. **Op state on the `GraphLowering` is untyped.** `iteration_space_ownership`,
+   `_loop_carry_record`, `loop_member` and the deferred set are attributes added with
+   `setattr`, and several helpers read `V.graph`. Two cards and two families reading
+   that directly means four readers of an informal contract.
+
+**What the plan takes from the alternative.** The drift risk in point 1 is real, so the
+SOG is kept thin:
+
+- The builder calls the helpers the passes call (`op_read_writes`,
+  `device_coordinates`, `indirect_forbidden_split_syms`) and never re-implements them.
+- A node keeps its op's buffer name, and `apply` resolves by name. `apply` first asserts
+  that the `GraphLowering`'s op names and order are the ones the builder saw.
+- Build, solve and apply run inside one pass, so no other pass can run in between.
+- Phase 1 is the drift test: `check_decisions` runs over the plans today's allocator
+  commits, and a fact the builder copied wrongly shows up as a report.
+- A rule is ported only when its family needs it as data. Until then the builder may
+  record the old function's result on the node as a split domain.
+
+**Verdict.** Keep the SOG. Revisit if Phase 1 cannot reach zero reports without the
+builder mirroring facts that no rule reads, because that is the sign the copy is carrying
+the `GraphLowering`'s structure and not the plan's.
 
 ### Class diagrams
 
@@ -82,32 +226,179 @@ classDiagram
     direction TB
 
     class SpyreOptimizationGraph {
-        +target: Target
         +nodes: list~OpNode~
         +data_edges: list~DataEdge~
         +pins: list~Pin~
         +cuts: set~int~
-        +add_node(node_type, name, axes, fields) OpNode
+        +add(node) OpNode
         +connect(out, in_port) DataEdge
-        +pin(target, what, value, source) Pin
-        +pins_on(target, what) list~Pin~
+        +pin(kind, subject, value, source) Pin
+        +pins_on(subject, kind) list~Pin~
         +step(node) int
         +lifetime(node) tuple
     }
+    class DataEdge {
+        <<dataclass>>
+        +src: OutPort
+        +dst: InPort
+        +in_place: bool | None
+        +steps: list~Step~
+        +read_layout() FixedTiledLayout
+        +read_view() PerCoreView | None
+    }
+    class Pin {
+        <<dataclass>>
+        +kind: PinKind
+        +subject: OpNode | DataEdge | Step
+        +value
+        +source: str
+        +internal: bool
+    }
+    class PinKind {
+        <<enum>>
+        STICK
+        DIM_ORDER
+        RESTICKIFY
+        WORK_DIVISION
+        COARSE_TILING
+        LX_RESIDENCY
+        LX_PREFETCH
+        DEFERRED_WRITE
+        IN_PLACE
+    }
+    class OpNode
+    class InPort
+    class OutPort
+    class Step
+
+    SpyreOptimizationGraph o-- OpNode : nodes, in op order
+    SpyreOptimizationGraph ..> DataEdge : data_edges, a derived list
+    SpyreOptimizationGraph o-- Pin : pins
+    OutPort o-- DataEdge : edges
+    InPort o-- DataEdge : edge
+    DataEdge --> OutPort : src
+    DataEdge --> InPort : dst
+    DataEdge o-- Step : steps
+    Pin --> PinKind : kind
+    Pin ..> OpNode : subject
+```
+
+**Edges belong to ports.** An in port holds the one edge that feeds it and an out port
+holds the edges that leave it. `connect` sets both ends, then inserts the edge into
+`graph.data_edges`, which is a reference list kept in topological order: by the
+consumer's position in `nodes`, then by its port order. An encoder that walks edges
+uses the list; a rule that asks about one operand uses the port. There is one edge
+object either way.
+
+**The graph has no hardware field.** The builder that made it knew the card, and the
+family and the check are handed the same `Hardware`. The graph can be built, copied,
+annealed and tested without one.
+
+**A pin is an assigned value and a record of who assigned it.** Every decision field is
+`None` until something decides it. `graph.pin(kind, subject, value, source)` writes the
+value into the subject's field and appends the `Pin`, so a pinned decision reads exactly
+like a solved one and the record says why it was not the solve's to make.
+
+- The encoder makes a constant for a field that has a pin and a variable for a field
+  that is `None`.
+- `read_back` fills only the fields that are `None`.
+- `check_decisions` confirms that every pin's subject still holds the pin's value.
+
+| `PinKind` | subject | field it assigns | what sets it |
+|---|---|---|---|
+| `STICK` | node | `layout`, its stick dim | graph-input arrival; through Stage 10, every op's stick as `propagate_spyre_tensor_layouts` fixed it |
+| `DIM_ORDER` | node | `layout`, its non-stick dim order | `reorder_nonstick_dims`, for a gather table or scatter destination |
+| `RESTICKIFY` | edge | a pinned `Step` in `steps` | `insert_restickify` |
+| `WORK_DIVISION` | compute node | `work_split` | `spyre_hint(work_div=...)`, `plan_sharded_hbm`, span floors, and any op divided before the solve |
+| `COARSE_TILING` | compute node | `tiling` | `for_each_tile` loops and span-overflow tiling |
+| `LX_RESIDENCY` | node or step | `resident`, and `offset` when the value gives one | committed-mode replays and the encoder's greedy pins; no user hint sets it today |
+| `LX_PREFETCH` | input node | `resident` | nothing today: `_eligible_clone_inputs` only narrows which inputs may be prefetched |
+| `DEFERRED_WRITE` | compute node | `deferred_write` | `validated_drain_plans` |
+| `IN_PLACE` | edge | `in_place` | `apply_loop_carries`, for a loop-carry update |
+
+`spyre_hint` accepts `work_div`, `named_dims`, `expected_named_dims` and
+`expected_reduction_dims` today, so `WORK_DIVISION` is the only kind a user sets
+directly. The others exist so that every decision another pass made before the solve
+has a kind and a source.
+
+"LX deferred write" is read here as a value that stays in LX and is written to HBM once,
+later: an output clone, a carry drained after its loop, a collective's staged operand.
+The first implementation decides none of these in the solve. It carries the ones the
+allocator plans today as `DEFERRED_WRITE` pins.
+
+#### Nodes and ports
+
+`OpNode` carries only what every node has. It is a dataclass, and it is abstract in the
+sense that nothing instantiates it: every node in a graph is one of the leaf types.
+Ports are fields of the leaf types, so a rule reads `matmul.x` and a type checker knows
+it is there.
+
+```python
+@dataclass(eq=False, kw_only=True)
+class OpNode:                               # never instantiated
+    name: str                               # the op's buffer name in the GraphLowering
+    layout: FixedTiledLayout | None
+    loop_path: tuple[int, ...] = ()
+    resident: bool | None = None
+    offset: int | None = None
+
+@dataclass(eq=False, kw_only=True)
+class InputNode(OpNode):
+    out: OutPort
+
+@dataclass(eq=False, kw_only=True)
+class ComputeNode(OpNode):                  # never instantiated
+    RESTRICTIONS: ClassVar[Restriction]
+    axes: tuple[Axis, ...]
+    out: OutPort
+    writes_into: OpNode | None = None
+    work_split: WorkSplit | None = None
+    tiling: TileSpec | None = None
+    deferred_write: OpNode | None = None
+
+@dataclass(eq=False, kw_only=True)
+class MatmulNode(ComputeNode):
+    RESTRICTIONS = (Restriction.WHOLE_STICKS | Restriction.MATMUL_STICKS
+                    | Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.ENCODED_K_UNSPLIT)
+    x: InPort
+    y: InPort
+    k: Axis
+    n: Axis
+```
+
+- `eq=False` keeps identity hashing, so a node can key a dict (`AnnealModel.domains`).
+- `kw_only=True` lets a subclass add required fields after the base's defaults.
+- The node dataclasses are not frozen, because `read_back` writes decisions onto them.
+  `RESTRICTIONS` is a class attribute, so it is the same for every node of a type and
+  no instance can change it.
+- `TileSpec` is today's dataclass from `scratchpad/plan_solver.py`, moved into the graph
+  layer.
+
+```mermaid
+classDiagram
+    direction TB
+
     class OpNode {
         <<abstract dataclass>>
-        +PORTS: tuple~str~$
-        +runs: bool$
         +name: str
-        +axes: tuple~Axis~
-        +size: int
-        +in_ports: dict~str, InPort~
+        +layout: FixedTiledLayout | None
+        +loop_path: tuple~int~
+        +resident: bool | None
+        +offset: int | None
+        +in_ports() tuple~InPort~
+    }
+    class InputNode {
         +out: OutPort
-        +restrictions: Restriction
-        +work_split: WorkSplit
-        +resident: bool
-        +offset: int
-        +port(name) InPort
+    }
+    class ComputeNode {
+        <<abstract dataclass>>
+        +RESTRICTIONS: Restriction$
+        +axes: tuple~Axis~
+        +out: OutPort
+        +writes_into: OpNode | None
+        +work_split: WorkSplit | None
+        +tiling: TileSpec | None
+        +deferred_write: OpNode | None
         +padded_reductions() list
         +whole_stick_factors(axis) tuple
         +broadcast_dims(port) list
@@ -115,110 +406,42 @@ classDiagram
         +footprint(splits, tiling) int
     }
     class PointwiseNode {
-        PORTS = in0 .. inN
+        +inputs: tuple~InPort~
     }
     class MatmulNode {
-        PORTS = x, y
+        +x: InPort
+        +y: InPort
         +k: Axis
         +n: Axis
     }
     class ReductionNode {
-        PORTS = in0
+        +src: InPort
     }
-    class IndirectNode {
-        PORTS = table, index, values
-        +scatter: bool
+    class GatherNode {
+        +table: InPort
+        +index: InPort
     }
-    class InputNode {
-        PORTS = none
-        runs = False
+    class ScatterNode {
+        +dest: InPort
+        +index: InPort
+        +values: InPort
     }
-    class DataEdge {
-        <<dataclass>>
-        +src: OutPort
-        +dst: InPort
-        +in_place: bool
-        +steps: list~Step~
-        +read_layout() FixedTiledLayout
-    }
-    class Pin {
-        <<dataclass>>
-        +target: OpNode | InPort | OutPort | DataEdge
-        +what: str
-        +value
-        +source: str
-        +internal: bool
-    }
-    class InPort
-    class OutPort
-    class Step
-    class Target
-
-    SpyreOptimizationGraph o-- OpNode : nodes, in op order
-    SpyreOptimizationGraph o-- DataEdge : data_edges
-    SpyreOptimizationGraph o-- Pin : pins
-    SpyreOptimizationGraph --> Target : target
-    OpNode <|-- PointwiseNode
-    OpNode <|-- MatmulNode
-    OpNode <|-- ReductionNode
-    OpNode <|-- IndirectNode
-    OpNode <|-- InputNode
-    OpNode *-- InPort : in_ports
-    OpNode *-- OutPort : out
-    DataEdge o-- Step : steps
-    Pin ..> DataEdge : or a port or a node
-```
-
-A subclass adds only the fields its restrictions read. `MatmulNode.k` and `.n` are the
-contraction axis and the output-column axis that `MATMUL_STICKS` reads (port `x` stuck
-on K, port `y` and the out port on N). The builder finds them once from the reads' index
-symbols, as `_matmul_layouts` does today with `find_reduction_var` and `find_matmul_generated_var`,
-including the `M = 1` and `N = 1` cases where one symbol simplifies away. Ports `x` and
-`y` bind to operands 0 and 1 (`identify_matmul_inputs` confirms the positional order).
-
-`IndirectNode` is a gather (an indirect read) or a scatter (an indirect write,
-`scatter = True`). Port `table` reads the shared value table or scatter destination,
-`index` reads the indices, and `values` reads a scatter's source (a gather leaves it
-unbound). Every core reads the table at one base address, so `INDIRECT_ACCESS` keeps its
-data dims unsplit; only the index-entry dims carry the op's parallelism.
-
-#### Ports
-
-A node connects to data edges through named ports: one `InPort` per operand it reads and
-one `OutPort` for what it writes. Each node type declares its port names in `PORTS`, so rules,
-pins and edges name an operand (`x`, `table`) rather than an index. Both are dataclasses
-with no shared base. They are not frozen, because `connect` attaches the edges after the
-builder makes them. The out port carries the node's output layout as a
-`FixedTiledLayout`, the host size and stride plus the `SpyreTensorLayout` that codegen
-uses, so every rule reads the same device layout the compiler commits.
-
-```mermaid
-classDiagram
-    direction TB
-
     class InPort {
         <<dataclass>>
         +name: str
         +node: OpNode
-        +axis_map: dict~Axis, int~
-        +facts: PortFact
         +operand: int
         +index: sympy.Expr
-        +edge: DataEdge
+        +axis_map: dict~Axis, int~
+        +facts: PortFact
+        +edge: DataEdge | None
     }
     class OutPort {
         <<dataclass>>
-        +name: str
         +node: OpNode
         +axis_map: dict~Axis, int~
         +facts: PortFact
-        +layout: FixedTiledLayout
         +edges: list~DataEdge~
-    }
-    class FixedTiledLayout {
-        +size: list
-        +stride: list
-        +device_layout: SpyreTensorLayout
     }
     class PortFact {
         <<Flag>>
@@ -228,63 +451,112 @@ classDiagram
         OVERLAPPING_READ
         DIRECT_READ_SOURCE
     }
+    class FixedTiledLayout {
+        +size: list
+        +stride: list
+        +device_layout: SpyreTensorLayout
+    }
     class DataEdge
 
-    OutPort *-- FixedTiledLayout : output layout
+    OpNode <|-- InputNode
+    OpNode <|-- ComputeNode
+    ComputeNode <|-- PointwiseNode
+    ComputeNode <|-- MatmulNode
+    ComputeNode <|-- ReductionNode
+    ComputeNode <|-- GatherNode
+    ComputeNode <|-- ScatterNode
+    OpNode o-- FixedTiledLayout : layout
+    InputNode *-- OutPort : out
+    ComputeNode *-- OutPort : out
+    ComputeNode *-- InPort : its named in ports
     OutPort o-- DataEdge : edges
     InPort o-- DataEdge : edge
     InPort ..> PortFact : derived by the builder
     OutPort ..> PortFact : derived by the builder
 ```
 
-An in port records how its operand is read: the operand index it is bound to, the read's
-index expression and its axis-to-dim map. The out port records the write's map. The
-builder works these out once, so a rule asks `node.port("x")` instead of searching the
-reads.
+**Which nodes lack inputs or an output.**
+
+- An `InputNode` has no in ports and does not run.
+- A loop-carry update has no buffer of its own. After `apply_loop_carries` its layout is
+  a `MutationLayoutSHOULDREMOVE` that points at the carry's storage, and every reader
+  reads the storage. Its node has `layout = None` and `writes_into` set to the storage's
+  node. Its out port still describes the write (the axis map), but it has no edges. The
+  write is an `IN_PLACE` pin, and placement gives it the storage's offset.
+- A `LoopNode` is not a node. The builder walks the flat view of `graph.operations` that
+  the passes get (`OpsView`), and each body op's node records its `loop_path`.
+
+So no port is common to every node, and `OpNode` declares none. `in_ports()` returns a
+node's in ports in operand order for code that walks every operand; it is derived from
+the leaf type's fields, and an `InputNode` returns none.
+
+**The layout belongs to the node.** In Inductor an op in `graph.operations` is its own
+output buffer: a `ComputedBuffer` has one `layout`. Stickification replaces a pointwise
+add's `FixedLayout` with a `FixedTiledLayout`, which is a `FixedLayout` subclass that
+adds the `SpyreTensorLayout` (`device_layout`). So yes, a pointwise add is assigned a
+`FixedTiledLayout`, and the node holds the same object. `split_multi_ops` runs before
+stickification, so one layout per op holds for every op the solve models. An in port has
+no layout of its own: `edge.read_layout()` is the last step's layout, or the producer's
+when the edge has no steps (see "Steps").
+
+**The leaf types.** A subclass adds its ports and only the fields its restrictions read.
+
+- `MatmulNode.k` and `.n` are the contraction axis and the output-column axis that
+  `MATMUL_STICKS` reads (port `x` stuck on K, port `y` and the out port on N). The
+  builder finds them once from the reads' index symbols, as `_matmul_layouts` does today
+  with `find_reduction_var` and `find_matmul_generated_var`, including the `M = 1` and
+  `N = 1` cases where one symbol simplifies away. Ports `x` and `y` bind to operands 0
+  and 1 (`identify_matmul_inputs` confirms the positional order).
+- `GatherNode` is an indirect read: `table` reads the shared value table and `index` the
+  indices. `ScatterNode` is an indirect write: `dest` reads the destination, `index` the
+  indices and `values` the source. They are two types so that a gather has no `values`
+  port to leave unbound and no rule tests a flag to learn which ports exist. Every core
+  reads the table or destination at one base address, so `INDIRECT_ACCESS` keeps its
+  data dims unsplit; only the index-entry dims carry the op's parallelism.
+- `PointwiseNode.inputs` is a tuple, because a pointwise op's operand count varies.
+
+**Ports.** An in port records how its operand is read: the operand index it is bound to,
+the read's index expression and its axis-to-dim map. The out port records the write's
+map. The builder works these out once, so a rule reads `node.x` instead of searching the
+reads. Both are dataclasses with no shared base, and they are not frozen: `graph.add`
+sets each port's `node`, and `connect` attaches the edges.
 
 A port also carries `facts`, a `PortFact` flag set the builder derives once, masked by
-the op config's `facts`, so a card that lacks a format never derives its fact. A fact
+the hardware's `facts`, so a card that lacks a format never derives its fact. A fact
 describes the tensor or the read behind one operand, not the op. A rule keyed on a fact
 therefore applies to every op that touches that tensor, through the port that carries
 it, and the port's axis map turns the tensor dims it names into the op's loop axes.
 `QFP8WT` on a weight restricts both the op that writes it (its out port) and the matmul
 that reads it (port `y`), and no node type mentions QFP8WT.
 
-#### Target and op factory
+#### Hardware and builder
 
-A `Target` is one card. Its `OpFactory` holds one `OpConfig` per node type, and `make`
-stamps that config onto each node it builds. A node type's fields and ports are the same
-on every card, because they describe the op; its flags and allowed facts are
-configuration, because they describe what the card can do with it.
+A `Hardware` is one accelerator card: everything about the card that the plan depends
+on. It is what earlier drafts called the target. A node type's fields, ports and
+restrictions are the same on every card, because they describe the op. What a card
+changes is configuration: its sizes, its formats, and the restrictions it lifts.
 
 ```mermaid
 classDiagram
     direction TB
 
-    class Target {
+    class Hardware {
         <<frozen dataclass>>
         +name: str
-        +ops: OpFactory
         +cores: int
         +lx_bytes: int
         +alignment: int
         +stick_bytes: int
+        +facts: PortFact
+        +waived: Mapping~type, Restriction~
         +rules: Rule
         +steps: frozenset~StepKind~
         +optimizations: Optimization
         +cost_model: CostModel
     }
-    class OpFactory {
-        <<frozen dataclass>>
-        +ops: dict~type[OpNode], OpConfig~
-        +make(node_type, name, axes, fields) OpNode
-        +with_type(node_type, changes) OpFactory
-    }
-    class OpConfig {
-        <<frozen dataclass>>
-        +ports: tuple~str~
-        +restrictions: Restriction
-        +facts: PortFact
+    class Builder {
+        +hardware: Hardware
+        +build(lowering) SpyreOptimizationGraph
     }
     class CostModel {
         +objective(graph) sympy.Expr
@@ -300,57 +572,98 @@ classDiagram
     class Optimization {
         <<Flag>>
     }
-    class OpNode
+    class PortFact {
+        <<Flag>>
+    }
+    class SpyreOptimizationGraph
+    class GraphLowering
 
-    Target *-- OpFactory : ops
-    Target *-- CostModel : cost_model
-    Target ..> Rule
-    Target ..> Optimization
-    OpFactory *-- OpConfig : one per node type
-    OpFactory ..> OpNode : makes
-    OpConfig ..> Restriction
+    Builder --> Hardware : made for
+    Builder ..> GraphLowering : reads
+    Builder ..> SpyreOptimizationGraph : makes
+    Hardware *-- CostModel : cost_model
+    Hardware ..> Rule
+    Hardware ..> Optimization
+    Hardware ..> PortFact : the formats it has
+    Hardware ..> Restriction : the ones it waives
 ```
 
-Every target fills `ops` for every node type. A second card that shares most of the first
-card's rules is derived from it, so the shared part is defined once and the differences
-are visible in one place:
+A second card that shares most of the first card's rules is derived from it, so the
+shared part is defined once and the differences are visible in one place:
 
 ```python
-SPYRE = Target(name="spyre", ops=SPYRE_OPS, cores=SPYRE_CORES, lx_bytes=SPYRE_LX_BYTES,
-               alignment=SPYRE_ALIGNMENT, stick_bytes=SPYRE_STICK_BYTES, rules=~Rule.NONE,
-               steps=frozenset({StepKind.COPY_OUT, StepKind.RESTICKIFY,
-                                StepKind.RELAYOUT}),
-               optimizations=~Optimization.NONE, cost_model=SpyreCostModel())
+SPYRE_V1 = Hardware(name="spyre_v1", cores=SPYRE_CORES, lx_bytes=SPYRE_LX_BYTES,
+                    alignment=SPYRE_ALIGNMENT, stick_bytes=SPYRE_STICK_BYTES,
+                    facts=~PortFact.NONE, waived={}, rules=~Rule.NONE,
+                    steps=frozenset({StepKind.COPY_OUT, StepKind.RESTICKIFY,
+                                     StepKind.RELAYOUT}),
+                    optimizations=~Optimization.NONE, cost_model=SpyreCostModel())
 
 # Illustration only: a card whose matmul may split an encoded K and that can transpose.
-OTHER = replace(
-    SPYRE,
-    name="other",
-    ops=SPYRE_OPS.with_type(
-        MatmulNode,
-        restrictions=SPYRE_OPS.ops[MatmulNode].restrictions
-        & ~Restriction.ENCODED_K_UNSPLIT),
-    steps=SPYRE.steps | {StepKind.TRANSPOSE},
+SPYRE_V2 = replace(
+    SPYRE_V1,
+    name="spyre_v2",
+    waived={MatmulNode: Restriction.ENCODED_K_UNSPLIT},
+    steps=SPYRE_V1.steps | {StepKind.TRANSPOSE},
 )
+
+HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
 ```
 
-- **Chosen from config.** `config.target` names an entry in `TARGETS`, so the target is
+- **Chosen from config.** `config.hardware` names an entry in `HARDWARE`, so the card is
   in the FX graph cache key and never comes from the environment at solve time.
-- **Read only through the graph.** `build_graph(ir, target)` makes every node through
-  `target.ops` and stores `graph.target`. The encoder, the cost model and
-  `check_decisions` read sizes, rules, steps and optimizations from `graph.target`, so
-  none of them takes a target argument and the solve and the check cannot see different
-  cards.
-- **A new card is one `Target` value**, plus a cost model if its numbers differ.
-- **Steps stay a table.** If a card's step footprints or constants differ, a step
-  factory in `Target` follows the same pattern. It is not built until a card needs it.
+- **The builder comes from a factory.** `builder_for(hardware)` returns a `Builder` made
+  for that card. It picks each op's node type with the predicates codegen uses,
+  constructs the node directly, and masks the port facts it derives with
+  `hardware.facts`. There is no op factory object between the builder and the node
+  classes.
+- **Restrictions are the node type's; a card can only lift one.**
+  `restrictions(node, hardware)` is `type(node).RESTRICTIONS` without
+  `hardware.waived.get(type(node))`. The encoder and `check_decisions` both call it, so
+  neither reads a restriction from a node instance. A restriction that only a new card
+  needs is added to the node type and waived on the cards that lack it.
+- **One `Hardware` per compile, passed explicitly.** `plan_allocation` hands the same
+  value to the builder, the family and `check_decisions`. Nothing else looks one up, so
+  the solve and the check cannot see different cards.
+- **A new card is one `Hardware` value**, plus a cost model if its numbers differ.
+- **Steps stay a table.** If a card's step footprints or constants differ, a step table
+  in `Hardware` follows the same pattern. It is not built until a card needs it.
 
 #### Steps
 
 A data edge carries an ordered list of steps that turn the producer's layout into the
-one the consumer reads. Each step has its own footprint, residency and offset, so
-placement treats it like a node. A step is one dataclass; what differs between kinds is
-a row in `STEP_KINDS`, and `apply(step, layout)` dispatches on the kind.
+one the consumer reads. Because the layout belongs to the node that writes it, the
+only way a consumer can read a layout other than its producer's is a step on the edge,
+so every step records the layout it writes.
+
+A step writes two things, and it records both:
+
+- **`layout`**, the `FixedTiledLayout` the step writes: the host size and stride and the
+  `SpyreTensorLayout`. A restickify changes its stick; a transpose would change its dim
+  order. It is made with `unallocated_copy`, so it shares no allocation with the
+  producer's.
+- **`view`**, the `PerCoreView` the step writes: which core owns which slice. A relayout
+  changes only this, as an `LXRelayoutPlan` goes from `source_view` to
+  `destination_view` today.
+
+A node's own view is the one its `work_split` gives. Today that view is
+`FixedTiledLayout.lx_view`; the SOG keeps it in a separate field so that nothing writes
+the `GraphLowering`'s layout objects before `apply`, and `apply` sets `lx_view` from it.
+
+An edge's read layout and read view are the last step's, or the producer's when the
+edge has no steps. The consumer's in-port facts are derived from that read layout, so a
+step that changes the layout changes them.
+
+A step that changes nothing is not a step: each kind changes exactly the parts its
+`STEP_KINDS` row names and keeps the rest of its input, and `check_decisions` checks
+that. Each step also has its own footprint, residency and offset, so placement treats
+it like a node. `apply` lowers a step to an op whose layout is the step's `layout`, as
+`insert_restickify` gives the restickify op it inserts its own `FixedTiledLayout`
+today.
+
+A step is one dataclass; what differs between kinds is a row in `STEP_KINDS`.
+`step_output(step, layout, view)` dispatches on the kind and gives the layout and view
+the step writes from the ones it reads.
 
 ```mermaid
 classDiagram
@@ -363,8 +676,8 @@ classDiagram
         +offset: int
         +footprint: int
         +pinned: bool
-        +to_stick: int | None
-        +to_view
+        +layout: FixedTiledLayout | None
+        +view: PerCoreView | None
         +reduction_split: int | None
     }
     class StepKind {
@@ -376,26 +689,39 @@ classDiagram
     }
     class DataEdge
 
+    class FixedTiledLayout
+    class PerCoreView
+
     DataEdge o-- Step : steps
     Step --> StepKind : kind
+    Step o-- FixedTiledLayout : layout it writes
+    Step o-- PerCoreView : view it writes
 ```
 
-| `StepKind` | `ORDER` | chosen or forced | where it lives | fields it uses |
-|---|---|---|---|---|
-| `COPY_OUT` | 0 | forced at a cut | HBM | none |
-| `RESTICKIFY` | 1 | forced where the read stick differs | LX or HBM | `to_stick` |
-| `RELAYOUT` | 2 | chosen | LX or HBM | `to_view`, `reduction_split` |
-| `TRANSPOSE` | out of scope | chosen | LX | a permutation |
+| `StepKind` | `ORDER` | chosen or forced | where it lives | what it changes | what it keeps |
+|---|---|---|---|---|---|
+| `COPY_OUT` | 0 | forced at a cut | HBM | where the data lives | layout and view |
+| `RESTICKIFY` | 1 | forced where the read stick differs | LX or HBM | `layout`: the stick, and the view it implies | host size and stride |
+| `RELAYOUT` | 2 | chosen | LX or HBM | `view`, keyed also by `reduction_split` | `layout` |
+| `TRANSPOSE` | out of scope | chosen | LX | `layout`: the device dim order | host size and stride, view |
+
+A field the kind keeps is `None` on the step and read from its input. Through Stage 10
+every restickify is pinned, so its `layout` is the one `insert_restickify` gave the op.
+From Stage 11 a restickify's `layout` follows from the consumer's stick, which the solve
+chooses.
 
 `TRANSPOSE` is listed only to show where it would go: a step that permutes the device
 dims of a resident tile, priced like a relayout. It is not built in this plan (see
 "Future work"), and its `ORDER` among the other steps is left for its own design. A
-target offers only the step kinds in `target.steps`.
+card offers only the step kinds in `hardware.steps`.
 
 #### Families
 
-A family is one object that encodes, solves and reads back. There is no separate
-factory, encoder, backend or model hierarchy. Each family encodes into its own native
+A family is one object that encodes, solves and reads back. The pipeline's encoder and
+solver are its `encode` and `solve` methods, and its `read_back` gives the solved SOG;
+there is no separate encoder, backend or model hierarchy. `family_for(solver, hardware)`
+makes one for a card, so two cards and two solvers give four families from two classes.
+Each family encodes into its own native
 model, wrapped in an `Encoding` record that holds what every family records. OR-Tools
 builds a CP-SAT `CpModel`. SA builds an `AnnealModel`, a port of today's
 `SaCoOptimizingSolver` state, because an annealer moves through divisions and a placement
@@ -412,6 +738,7 @@ classDiagram
         +RULES: Rule$
         +STEPS: frozenset~StepKind~$
         +OPTIMIZATIONS: Optimization$
+        +hardware: Hardware
         +encode(graph) Encoding
         +solve(encoding, settings) Solution
         +read_back(solution, graph)
@@ -463,12 +790,12 @@ sequenceDiagram
     participant C as CostModel
     participant IR as GraphLowering
 
-    P->>G: build_graph(ir, target): nodes through target.ops, edges, pins
-    P->>F: encode(graph), family from config
+    P->>G: builder_for(hardware).build(lowering): nodes, edges, pins
+    P->>F: encode(graph), family from config and hardware
     F->>F: op level: table, residency rules, sticks, each node's flags
     F->>F: edge and op-op level: restickify, relayout, copy-out, cuts, in-place overwrite
     F->>F: graph level: record the boxes to place
-    F->>C: graph.target.cost_model.objective(graph)
+    F->>C: hardware.cost_model.objective(graph)
     C-->>F: sympy expression over named symbols
     F->>F: encode the objective by symbol name
     F-->>P: encoding
@@ -476,14 +803,15 @@ sequenceDiagram
     F->>F: solve and place (natively or by packing)
     F-->>P: solution: status, objective, offsets
     alt proven infeasible
-        P->>P: warn naming the user hints, return the graph unchanged
+        P->>P: warn naming the user hints, return the GraphLowering unchanged
     else out of time with no plan
         P->>P: encode and solve again with the fallback family (SA)
     end
     P->>F: read_back(solution, graph)
     F->>G: decode splits, layouts, residency, offsets, steps, cuts, in-place overwrite
-    P->>P: check_decisions(graph): every rule, no solver
-    P->>IR: commit(graph): insert steps in order, divisions, offsets
+    P->>P: check_decisions(graph, hardware): every rule, no solver
+    P->>IR: apply(graph, lowering): insert steps in order, divisions, offsets
+    IR-->>P: the same GraphLowering, planned
 ```
 
 ### Restrictions
@@ -502,7 +830,7 @@ class Restriction(Flag):
                                        # broadcast dims are exempt
     INDIRECT_ACCESS = auto()           # a gather table's or scatter destination's data dims stay
                                        # unsplit; so does an entry dim whose last index stick is
-                                       # partial, unless the gather output was padded to a stick
+                                       # partial
     ENCODED_K_UNSPLIT = auto()         # K stays unsplit when a port is QFP8WT or STAGGERED_EA
 
 class PortFact(Flag):
@@ -529,21 +857,23 @@ class Optimization(Flag):
     COARSE_TILING = auto()   # coarse tiles and their nests
 ```
 
-Each node type's restrictions in `SPYRE_OPS`, and the fields they read:
+Each node type's `RESTRICTIONS`, and the fields they read:
 
 | node type | restrictions | fields the restrictions read |
 |---|---|---|
 | `PointwiseNode` | `WHOLE_STICKS \| POINTWISE_STICKS` | ports' axis maps |
 | `MatmulNode` | `WHOLE_STICKS \| MATMUL_STICKS \| PADDED_REDUCTION_UNSPLIT \| ENCODED_K_UNSPLIT` | `k`, `n`, ports' facts |
 | `ReductionNode` | `WHOLE_STICKS \| PADDED_REDUCTION_UNSPLIT` | padded reductions |
-| `IndirectNode` | `WHOLE_STICKS \| INDIRECT_ACCESS` | `scatter`, ports `table` and `index` |
-| `InputNode` | `NONE` | none |
+| `GatherNode` | `WHOLE_STICKS \| INDIRECT_ACCESS` | ports `table` and `index` |
+| `ScatterNode` | `WHOLE_STICKS \| INDIRECT_ACCESS` | ports `dest` and `index` |
 
-- **Flags are set per node by the factory.** The builder never assigns `restrictions`
-  after `make`, and it asserts that every node of one type carries that type's config,
-  so two matmuls in one graph cannot disagree. A test changes flags by building with a
-  derived target, for example
-  `replace(SPYRE, ops=SPYRE_OPS.with_type(ReductionNode, restrictions=...))`, so
+An `InputNode` is not a `ComputeNode` and has no restrictions.
+
+- **Flags are a class attribute of the node type.** No node instance holds
+  restrictions, so two matmuls in one graph cannot disagree. The encoder and
+  `check_decisions` read them through `restrictions(node, hardware)`, which removes the
+  flags the card waives. A test changes flags with a derived hardware, for example
+  `replace(SPYRE_V1, waived={ReductionNode: Restriction.PADDED_REDUCTION_UNSPLIT})`, so
   `encode` and `check_decisions` take no override argument.
 - **A flag only names a rule.** Two functions turn a flag into data from the node's
   facts and the fields its node type adds:
@@ -562,29 +892,32 @@ Each node type's restrictions in `SPYRE_OPS`, and the fields they read:
   An op flag can also require a fact. `ENCODED_K_UNSPLIT` keeps a matmul's K unsplit
   only when one of its ports is `QFP8WT` or `STAGGERED_EA`.
 - **An optimization that is off gets no variables.** The encoder creates none for an
-  axis outside `graph.target.optimizations` (narrowed further by config, as coarse
+  axis outside `hardware.optimizations` (narrowed further by config, as coarse
   tiling is today), and `check_decisions` rejects a plan that uses it anyway.
-- **Coverage is checked at config time.** `coverage(family, target)` reports every
-  restriction (across all node types), rule, step kind and optimization the target uses
-  that the family's `ENCODES`, `RULES`, `STEPS` or `OPTIMIZATIONS` lacks. Tests run over
-  every (family, target) pair, and a gap is an explicit skip.
+- **Coverage is checked at config time.** `coverage(family, hardware)` reports every
+  restriction (across all node types, less the waived ones), rule, step kind and
+  optimization the card uses that the family's `ENCODES`, `RULES`, `STEPS` or
+  `OPTIMIZATIONS` lacks. Tests run over every (family, hardware) pair, and a gap is an
+  explicit skip.
 - **A new flag needs three things:** its data (a new field on the node types it applies
   to, if the existing ones don't hold it), an encoding in each family that serves a card
-  using it, and a check. Cards without the flag never see it.
+  using it, and a check. Cards without the flag waive it.
 
 **Always-on rules** hold on every card, so they are not flags. The `ALWAYS` list names
 the check functions; the encoder always applies them and `check_decisions` always checks
-them, with sizes read from `graph.target`:
+them, with sizes read from the `Hardware` they are given:
 
 - the split divides the axis;
-- the core budget (`target.cores`) holds;
+- the core budget (`hardware.cores`) holds;
 - the residency rules hold;
 - a restickify appears only where the read stick differs;
+- each step changes only what its kind changes, and the consumer reads the edge's read
+  layout and read view;
 - pinned steps stay;
 - in-place conditions hold;
 - the rules each port fact names hold;
 - tiles line up inside a nest;
-- resident boxes fit LX (`target.lx_bytes`) and never overlap.
+- resident boxes fit LX (`hardware.lx_bytes`) and never overlap.
 
 The four `Rule` flags describe this hardware rather than arithmetic, so another card may
 drop them. Which rules belong in `Rule` and which in `ALWAYS` is provisional and is
@@ -596,13 +929,15 @@ Data edges carry no restrictions.
 
 | topic | decision |
 |---|---|
-| Targets | One frozen `Target` per accelerator card: op factory, sizes, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
-| Node types | A dataclass subclass of `OpNode` per op kind, adding only the fields its restrictions read (`MatmulNode.k` and `.n`, `IndirectNode.scatter`) and declaring its `PORTS`. The target's `OpFactory` sets each node's flags and allowed facts from its type's `OpConfig` at build, so a card's differences live in configuration, not in new node classes. |
+| Entry point | `plan_allocation(lowering: GraphLowering) -> GraphLowering`. It builds the SOG, solves, checks and applies, and returns the same `GraphLowering`, planned. Only the builder reads the `GraphLowering` and only `apply` writes it. Planning directly on the `GraphLowering` was considered and rejected; see "Alternative considered". |
+| Hardware | One frozen `Hardware` per accelerator card: sizes, formats, waived restrictions, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
+| Builder | `builder_for(hardware)` returns the `Builder` for a card, and `build(lowering)` returns the SOG. It constructs node classes directly; there is no op factory. |
+| Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute; a card lifts one through `hardware.waived`, so a card's differences live in configuration, not in new node classes. |
 | Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
-| Graph inputs | Leaf `InputNode`s with downstream edges only. How an input arrives (its stick) is a pin. |
-| Ports | Every operand a node reads is a named `InPort` and its output an `OutPort`, both dataclasses, with names declared per node type. Data edges run from an out port to an in port, and rules and pins name ports, never operand indices. |
-| Port facts | A `PortFact` set on each port, derived once by the builder and masked by the op config. Out-port facts come from the layout's element arrangement. In-port facts come from the edge's read layout, so a step that changes the layout changes them, and from the read itself (overlap, direct-read provenance). Rules keyed on a tensor property live here, not on node types. |
-| Layout | One `FixedTiledLayout` per node, on its out port, carrying its `SpyreTensorLayout`. An in port holds no layout of its own: what a consumer needs is a restriction over its port names, and a mismatch is a step on the edge. |
+| Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives (its stick) is a `STICK` pin. |
+| Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the leaf node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules and pins name ports, never operand indices. |
+| Port facts | A `PortFact` set on each port, derived once by the builder and masked by the hardware's `facts`. Out-port facts come from the layout's element arrangement. In-port facts come from the edge's read layout, so a step that changes the layout changes them, and from the read itself (overlap, direct-read provenance). Rules keyed on a tensor property live here, not on node types. |
+| Layout | One `FixedTiledLayout` per node, on the node, as a `ComputedBuffer` holds it today, carrying its `SpyreTensorLayout`. A loop-carry update has none and names the storage it writes into. An in port holds no layout of its own: what a consumer needs is a restriction over its ports, and a mismatch is a step on the edge. Each step records the `FixedTiledLayout` and `PerCoreView` it writes, so an edge's read layout is its last step's. |
 | Memory | No `Buffer` class. Nodes and steps carry their own footprint, residency and offset, and placement works over both. |
 | Who applies rules | The family's `encode`, at op, edge, op-op and graph level. There is no separate lookup or strategy object. |
 | Residency rules | Always on, applied while the table is built. A division is banned together with residency rather than removed. |
@@ -614,17 +949,18 @@ Data edges carry no restrictions.
 | Relayout | A chosen step, keyed by the producer's reduction split as well as the two layouts, so a completed-reduction route can read only the last core of each K group. Only from a resident source: a spilled producer reloads from HBM in the consumer's configuration. Inside a tile it is priced per tile times the trip count. Never across a cut. |
 | In-place overwrite | A variable on the edge: the consumer's output overwrites the producer's storage in LX. Allowed only when the read pattern is safe, with adjacent lifetimes, both resident, same layout and footprint, and at most one per op. The pair shares one offset. Safety is a property of the memory read pattern, not of the op kind. The first implementation keeps today's eligibility (`get_op_pointwise_inputs`, a read at the producer's index) so plans stay at parity, and "Future work" widens it. |
 | LX prefetch | Loading a graph input into LX once, ahead of its readers, so each reader avoids its own HBM read. The code calls this an input clone. Whether and where to prefetch is an optimization axis, and where that is decided is an implementation detail: the solve or a pre-solve pass. The first implementation decides it as today: `_eligible_clone_inputs` names the inputs read more than once that fit LX, and the solve chooses their residency and view. Output clones copy a value back to HBM, so they are not prefetches and keep their name. |
-| Optimizations | `target.optimizations` names the decision axes the solve may use. An axis that is off gets no variables, and `check_decisions` rejects a plan that uses it. |
-| Objective | A sympy expression from the target's cost model. The family's `encode` consumes it and encodes it into its own variables by symbol name, and an unknown name fails. More cores only break ties. |
+| Optimizations | `hardware.optimizations` names the decision axes the solve may use. An axis that is off gets no variables, and `check_decisions` rejects a plan that uses it. |
+| Objective | A sympy expression from the hardware's cost model. The family's `encode` consumes it and encodes it into its own variables by symbol name, and an unknown name fails. More cores only break ties. |
 | Placement | A family detail. CP-SAT places natively (offsets under a 2-D no-overlap) or by packing (a cumulative under a roof, then a first-fit packer; on overflow the roof comes down and the model is solved again). Annealing and MIP solvers pack. |
-| Families | One object per family encodes, solves and reads back; there is no factory, encoder, backend or model hierarchy. Chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own native model inside an `Encoding` record; CPMpy is future work. |
-| Pins | Constraints that narrow the solve, never decisions, never dropped. They come from hints, graph-input arrival, the restickify pre-pass, hazards, and greedy pins the encoder may add to cut search. Internal pins must never be infeasible. |
+| Families | One object per family encodes, solves and reads back; there is no separate encoder, backend or model hierarchy. `family_for(solver, hardware)` makes it for a card. The solver is chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own native model inside an `Encoding` record; CPMpy is future work. |
+| Pins | Constraints that narrow the solve, never decisions, never dropped. A pin has a `PinKind`, a subject, a value and a source, and its value is also assigned to the subject's decision field, so a pinned field reads like a solved one. `read_back` fills only unassigned fields. Pins come from hints, graph-input arrival, the restickify pre-pass, loops and their carries, drain plans, and greedy pins the encoder may add to cut search. Internal pins must never be infeasible. |
+| LX deferred write | A value kept in LX and written to HBM once, later: an output clone, a carry drained after its loop, a collective's staged operand. Not a solve axis in the first implementation. The ones the allocator plans today (`validated_drain_plans`) reach the graph as `DEFERRED_WRITE` pins, and `_stage_collective_outputs` stays a completion step after the solve. |
 | Failure | A model proven infeasible is returned infeasible, with nothing decoded or committed and a warning naming the user hints. A solve out of time with no plan is retried with the fallback family (SA by default), which encodes the same graph into its own model. A failed check raises `RuleViolation`, because it means a bug. |
-| Decisions | They live in the solution. `read_back` decodes them onto the graph only from a plan, and commit lowers from the graph. |
+| Decisions | They live in the solution. `read_back` decodes them onto the graph only from a plan, and `apply` lowers from the graph. |
 | Determinism | Opt-in. `SolveSettings(deterministic=True)` budgets by deterministic time with a fixed seed and interleaved search. Otherwise speed wins. |
-| Loops | Not modelled. User-written loops are opaque hazards, pinned and never re-tiled. Drains stay with whatever inserts them. |
-| After commit | `LxContextSwitchingPass` stays a separate pass. |
-| Out of the first implementation | Lazy work division, multi-level tiles, a second card's `Target`, and everything under "Future work": the CPMpy family, explanations, SA over CPMpy, axis rotations (with the `TRANSPOSE` step), stick layout optimization and different cards in one program. |
+| Loops | A `for_each_tile` loop reaches planning as a `LoopNode`. The builder reads the flat view of its body, and each body node records its `loop_path`. The loop's tiling is a `COARSE_TILING` pin, each carry update is an `IN_PLACE` pin onto the carry's storage, and a planned drain is a `DEFERRED_WRITE` pin. The solve never re-tiles a pinned loop. |
+| After apply | `LxContextSwitchingPass` stays a separate pass. |
+| Out of the first implementation | Lazy work division, multi-level tiles, a second card's `Hardware`, and everything under "Future work": the CPMpy family, explanations, SA over CPMpy, axis rotations (with the `TRANSPOSE` step), stick layout optimization and different cards in one program. |
 
 ## Stages
 
@@ -650,44 +986,54 @@ and either justified or fixed.
 - No production code changes in this stage.
 
 **Stage 1. Graph types.**
-- Add the dataclasses `SpyreOptimizationGraph`, `OpNode` and its subtypes with their
-  `PORTS` (`PointwiseNode`, `MatmulNode` with `k` and `n`, `ReductionNode`,
-  `IndirectNode` with `scatter`, `InputNode`), `InPort`, `OutPort`, `DataEdge`, `Pin`,
-  `Step`, `WorkSplit` and `Axis`, the enum `StepKind` with the `STEP_KINDS` table, and
-  `PortFact`. Layouts are torch-spyre's own
+- Add the dataclasses `SpyreOptimizationGraph`, the abstract `OpNode` and `ComputeNode`,
+  the leaf node types with their ports and `RESTRICTIONS` (`InputNode`, `PointwiseNode`,
+  `MatmulNode` with `k` and `n`, `ReductionNode`, `GatherNode`, `ScatterNode`),
+  `InPort`, `OutPort`, `DataEdge`, `Pin`, `Step`, `WorkSplit` and `Axis`, the enums
+  `PinKind` and `StepKind` with the `STEP_KINDS` table, and `PortFact`. `TileSpec` moves
+  here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
   `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
-- Add `Target`, `OpFactory` and `OpConfig`, and the `SPYRE` target with `SPYRE_OPS` for
-  every node type. `config.target` selects it and defaults to `SPYRE`.
-- The graph layer imports no solver.
-- Unit tests cover: a node's flags and allowed facts come from its type's config, a derived
-  target changes only what it names, ports by name, port facts masked by the config,
-  lifetimes, an edge's read layout after its steps, and pins by source.
+- Add `Hardware`, `restrictions(node, hardware)` and the `SPYRE_V1` hardware.
+  `config.hardware` selects it and defaults to `SPYRE_V1`.
+- The graph layer imports no solver, and a graph holds no `Hardware`.
+- Unit tests cover: a node type's flags less the ones a hardware waives, a derived
+  hardware changes only what it names, typed ports and `in_ports()`, a carry update
+  with no layout, `graph.data_edges` in topological order, lifetimes, an edge's read
+  layout after its steps, a pin assigning its subject's field, and pins by kind and
+  source.
 
 **Stage 2. Builder.**
-- `build_graph(ir, target)` makes one node per op through `target.ops`, choosing the
-  node type with the same predicates codegen uses, keeps the nodes in op order, and stores
-  `graph.target`. It asserts that every node of one type carries that type's config.
+- `builder_for(hardware).build(lowering)` makes one node per leaf op of the
+  `GraphLowering`, reading the flat view of `graph.operations` so a `LoopNode`'s body
+  ops become nodes with a `loop_path`. It chooses the node type with the same predicates
+  codegen uses and keeps the nodes in op order. It calls the helpers the passes call and
+  re-implements none.
+- A `MutationLayoutSHOULDREMOVE` op that is a declared loop-carry update becomes a node
+  with no layout and `writes_into` set. Any other mutation stays out of LX, as today.
 - It binds each operand to its node type's in port, works out each port's axis-to-dim map once
   from the read's index expression, and connects data edges from out port to in port.
-- It derives each port's facts, masked by the op config: `QFP8WT` and `STAGGERED_EA`
+- It derives each port's facts, masked by `hardware.facts`: `QFP8WT` and `STAGGERED_EA`
   from the layout's element arrangement, `OVERLAPPING_READ` from the read's coordinates
   (`overlapping_coordinate_extents`), and `DIRECT_READ_SOURCE` from a staged copy's
   saved direct-read record.
-- It adds pins for:
-  - graph-input arrival;
-  - restickifies the pre-pass inserted (pinned steps);
-  - work-division hints;
-  - hazards (user-written loops, drains);
-  - every op's stick as `propagate_layouts` fixed it;
-  - the dim order `reorder_nonstick_dims` gives a gather table or scatter destination.
-- The stick pins keep Phases 1–2 at parity: commit then never changes a layout, and
+- It adds pins, each with its `PinKind`:
+  - `STICK`: graph-input arrival, and every op's stick as `propagate_layouts` fixed it;
+  - `DIM_ORDER`: the dim order `reorder_nonstick_dims` gives a gather table or scatter
+    destination;
+  - `RESTICKIFY`: restickifies the pre-pass inserted (pinned steps);
+  - `WORK_DIVISION`: hints, `plan_sharded_hbm` splits, span floors, and every op that
+    reaches planning divided. An op `defer_work_division` left undivided gets none;
+  - `COARSE_TILING`: `for_each_tile` loops and span-overflow tiling;
+  - `IN_PLACE`: loop-carry updates;
+  - `DEFERRED_WRITE`: `validated_drain_plans`.
+- The stick pins keep Phases 1–2 at parity: `apply` then never changes a layout, and
   Stage 11 lifts them.
 - Build from the allocator's full record list, never from a solver's filtered view.
 
 **Stage 3. Restrictions and the check.**
 - Add `Restriction`, `Rule`, `Optimization`, `ALWAYS`, the residency rules,
-  `splits_while_stuck`, `stick_tables`, `check_decisions(graph)` and
-  `coverage(family, target)`.
+  `splits_while_stuck`, `stick_tables`, `check_decisions(graph, hardware)` and
+  `coverage(family, hardware)`.
 - Confirm which of today's always-on rules are card properties (`Rule`) and which are
   arithmetic (`ALWAYS`).
 - They take over these rules from today's code:
@@ -698,9 +1044,8 @@ and either justified or fixed.
     Examples are the qfp8wt K split domain, `plain_reduction_k_split_domains` and
     `reduction_window_blocked_vars`;
   - `indirect_access_split_domains` (`indirect_forbidden_split_syms`) becomes
-    `INDIRECT_ACCESS`. The flag reads its shared-table dims from the node's `table`
-    port and its partial-stick entry dims from its `index` port; whether the gather output
-    was padded (`is_output_stick_aligned_for_entry`) is a fact the builder records;
+    `INDIRECT_ACCESS`. The flag reads its shared-table dims from the node's `table` or
+    `dest` port and its partial-stick entry dims from its `index` port;
   - the rules keyed on a tensor property become port-fact rules:
     `qfp8wt_split_domains` (`QFP8WT`), `overlapping_window_split_domains`
     (`OVERLAPPING_READ`) and `direct_read_source_stick_split_domains`
@@ -711,6 +1056,12 @@ and either justified or fixed.
     `POINTWISE_STICKS`;
   - `WorkDivisionContext.is_legal`, `ResidencyChecks` and
     `check_in_place_parent_is_read` become always-on rules or `Rule` flags.
+- **Open before this stage starts.** `collect_work_division_constraints` runs sixteen
+  functions at `2f4e8b5a`. Eight are not placed above: `conv_spatial_blocked_vars`,
+  `coarse_tile_local_dim_split_domains`, `aligned_ownership_split_domains`,
+  `restickify_padding_blocked_vars`, `topk_split_domains` and the three
+  `keep_by_index_*` functions. Each needs a flag, a port fact or an always-on rule, and
+  the top-k and keep-by-index ones may need node types beyond the six here.
 - `check_decisions` runs on every plan today's solve commits. It reports but never
   fails a compile.
 - **Phase 1 exit:** across the unit and device suites, `check_decisions` reports nothing,
@@ -719,7 +1070,7 @@ and either justified or fixed.
 ### Phase 2: the OR-Tools and SA families, behind config
 
 **Stage 4. Cost model.**
-- `SpyreCostModel.objective(graph)`, held by the `SPYRE` target, ports today's objective:
+- `SpyreCostModel.objective(graph)`, held by the `SPYRE_V1` hardware, ports today's objective:
   - `spill_cost`, with graph inputs and outputs discounted;
   - `_cut_traffic_terms` for copy-outs;
   - the co-optimizing cost expression's per-bundle terms and relayout charges;
@@ -756,8 +1107,9 @@ and either justified or fixed.
 - **LX prefetch reads** are constraints between the prefetched input's view and the consumer's.
 
 **Stage 7. Families and placement.**
-- Add the `Family` protocol, `Encoding` and `OrToolsFamily`, registered in `FAMILIES`
-  and chosen by a `config.layout_solver` value.
+- Add the `Family` protocol, `Encoding`, `OrToolsFamily` and `family_for(solver,
+  hardware)`, which looks the class up in `FAMILIES` by a `config.layout_solver` value
+  and makes it for the hardware.
 - `OrToolsFamily.solve` places in one of two modes, set by its `placement` field from a
   config option:
   natively, under a 2-D no-overlap, or by packing (a cumulative under a roof, then
@@ -793,7 +1145,9 @@ and either justified or fixed.
   on every one.
 
 **Stage 9. `plan_allocation` and `optimize`.**
-- `optimize` runs encode → solve, then `read_back` → `check_decisions` → commit.
+- `plan_allocation(lowering)` builds the graph and calls `optimize`, which runs
+  encode → solve, then `read_back` → `check_decisions`; `apply` then returns the
+  `GraphLowering`. Until Stage 10, `apply` is today's `_push_allocation` path.
 - **A model proven infeasible** returns with a warning naming the user hints, and
   nothing is decoded or committed.
 - **A solve out of time with no plan** encodes and solves the graph again with the
@@ -807,13 +1161,15 @@ and either justified or fixed.
     committed mode (every division pinned);
   - planning time on the zoo stays within run-to-run noise of today's.
 
-### Phase 3: commit, sticks in the solve, switch-over
+### Phase 3: apply, sticks in the solve, switch-over
 
-**Stage 10. Commit.**
-- `commit(graph)` inserts each edge's steps in canonical order (pinned steps
-  already exist), then commits divisions and offsets through `GraphEditor`. This
-  replaces `_push_allocation`.
-- `LxContextSwitchingPass` runs after commit, unchanged.
+**Stage 10. Apply.**
+- `apply(graph, lowering)` first asserts that the `GraphLowering`'s op names and order
+  are the ones the builder saw. It then inserts each edge's steps in canonical order
+  (pinned steps already exist), commits divisions, LX views and offsets through
+  `GraphEditor`, and returns the `GraphLowering`. This replaces `_push_allocation`,
+  `commit_divisions` and `commit_lx_views`.
+- `LxContextSwitchingPass` runs after `apply`, unchanged.
 
 **Stage 11. Sticks in the solve.**
 - Lift the Stage 2 stick pins, except graph inputs and pre-pass restickifies. The
@@ -853,8 +1209,8 @@ and either justified or fixed.
 
 ## Future work
 
-None of this is staged above. Each item builds on the graph, the flags, the targets and
-the families without changing them.
+None of this is staged above. Each item builds on the graph, the flags, the hardware
+descriptions and the families without changing them.
 
 - **CPMpy family.** `CpmpyFamily` encodes the same graph and flags
   into a CPMpy model, so any solver CPMpy drives (OR-Tools, Exact, Gurobi and others)
@@ -918,10 +1274,11 @@ the families without changing them.
     criterion. The code base does not use constraint relaxation today, so this is new
     work to build and tune.
 - **Different cards in one program.** Partition the FX graph by device before Build.
-  Each partition gets its own graph, target and solve, and a tensor that crosses cards
+  Each partition gets its own graph, hardware and solve, and a tensor that crosses cards
   goes through HBM as an ordinary graph input and output of its partition. A solve that
-  spans cards, sharing LX or core decisions, would need a target per node, which the op
-  factory already allows, and transfer steps between cards. Not built until a workload
+  spans cards, sharing LX or core decisions, would need a hardware per node, which the
+  graph does not carry (the family would take a node-to-hardware map), and transfer
+  steps between cards. Not built until a workload
   needs it.
 - **Soft checks after the scheduler and codegen.** The optimizer runs before both, so the
   final SuperDSC can drift from the plan. `SpyreOptimizationGraph` gives one representation
