@@ -944,7 +944,8 @@ class Optimization(Flag):
     COARSE_TILING = auto()   # coarse tiles and their nests
 ```
 
-Each shared node type's `RESTRICTIONS`, and the fields they read:
+Each shared node type's `RESTRICTIONS`, and the fields they read. The list grows as
+rules are ported: an op whose rules differ gets its own subclass then.
 
 | node type | restrictions | fields the restrictions read |
 |---|---|---|
@@ -1149,12 +1150,15 @@ and either justified or fixed.
     `POINTWISE_STICKS`;
   - `WorkDivisionContext.is_legal`, `ResidencyChecks` and
     `check_in_place_parent_is_read` become always-on rules or `Rule` flags.
-- **Open before this stage starts.** `collect_work_division_constraints` runs sixteen
-  functions at `2f4e8b5a`. Eight are not placed above: `conv_spatial_blocked_vars`,
+- **The rest of `collect_work_division_constraints`.** It runs sixteen functions at
+  `2f4e8b5a`, and the list above names eight. The others (`conv_spatial_blocked_vars`,
   `coarse_tile_local_dim_split_domains`, `aligned_ownership_split_domains`,
   `restickify_padding_blocked_vars`, `topk_split_domains` and the three
-  `keep_by_index_*` functions. Each needs a flag, a port fact or an always-on rule, and
-  the top-k and keep-by-index ones may need node types beyond the six here.
+  `keep_by_index_*` functions) move the same way: an op-specific one lands in the
+  `RESTRICTIONS` and fields of the node subclass for that op, and one keyed on a tensor
+  becomes a port fact. Where no subclass fits yet, as for top-k, the port adds one,
+  matched by the factory ahead of the broad class it narrows. The node types this plan
+  names are the ones its rules need so far, not a complete list.
 - `check_decisions` runs on every plan today's solve commits. It reports but never
   fails a compile.
 - **Phase 1 exit:** across the unit and device suites, `check_decisions` reports nothing,
