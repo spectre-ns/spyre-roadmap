@@ -339,9 +339,26 @@ allocator plans today by setting `deferred_write`.
 #### Nodes and ports
 
 `OpNode` carries only what every node has. It is a dataclass, and it is abstract in the
-sense that nothing instantiates it: every node in a graph is one of the leaf types.
-Ports are fields of the leaf types, so a rule reads `matmul.x` and a type checker knows
-it is there.
+sense that nothing instantiates it: every node in a graph is an instance of a concrete
+subclass. Ports are fields of the concrete types, so a rule reads `matmul.x` and a type
+checker knows it is there.
+
+**The node types are not exhaustive.** The six concrete types below are the ones this
+plan's rules need so far, not a closed set, and any of them may be subclassed again:
+
+- a narrower op under a broad one, such as a top-k node under `ReductionNode` when its
+  rules are ported;
+- a card-specific variant, such as `MatmulNodeV2` (see "Hardware, builder and op
+  factory").
+
+So no code may assume it has seen every type:
+
+- no exhaustive `match` over node classes and no `assert_never`;
+- a rule selects the nodes it applies to by `restrictions(node)`, or by `isinstance`
+  against the type whose fields it reads, so a subclass inherits every rule of its
+  parent;
+- the only list of classes is a card's tuple in the op factory, and it is ordered, not
+  complete: an op no class matches is reported.
 
 ```python
 @dataclass(eq=False, kw_only=True)
@@ -501,7 +518,7 @@ classDiagram
 
 So no port is common to every node, and `OpNode` declares none. `in_ports()` returns a
 node's in ports in operand order for code that walks every operand; it is derived from
-the leaf type's fields, and an `InputNode` returns none.
+the concrete type's fields, and an `InputNode` returns none.
 
 **The layout belongs to the node.** In Inductor an op in `graph.operations` is its own
 output buffer: a `ComputedBuffer` has one `layout`. Stickification replaces a pointwise
@@ -512,7 +529,8 @@ stickification, so one layout per op holds for every op the solve models. An in 
 no layout of its own: `edge.read_layout()` is the last step's layout, or the producer's
 when the edge has no steps (see "Steps").
 
-**The leaf types.** A subclass adds its ports and only the fields its restrictions read.
+**The concrete types named here.** A subclass adds its ports and only the fields its
+restrictions read.
 
 - `MatmulNode.k` and `.n` are the contraction axis and the output-column axis that
   `MATMUL_STICKS` reads (port `x` stuck on K, port `y` and the out port on N). The
@@ -692,7 +710,7 @@ one card; a subclass is enough while there is one.
   factory, that function and the card-dependent methods, and no rule.
 - **The factory is the only constructor.** The builder never calls a node class
   directly, so a node's class always matches the card its graph was built for. A test
-  that builds a graph by hand, with no IR, constructs leaf classes directly and passes
+  that builds a graph by hand, with no IR, constructs node classes directly and passes
   no factory.
 
 The rest of a card is data. A second card that shares most of the first card's rules is
@@ -1031,10 +1049,10 @@ Data edges carry no restrictions.
 | Entry point | `plan_allocation(lowering: GraphLowering) -> None`, a pre-scheduling pass with the usual signature. It builds the SOG, solves, checks and applies in place. Only the builder reads the `GraphLowering`, and only `apply_plan(graph, lowering)`, a free function independent of the builder, writes it. Planning directly on the `GraphLowering` was considered and rejected; see "Alternative considered". |
 | Hardware | One frozen `Hardware` per accelerator card: sizes, formats, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
 | Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It makes each node with `OpFactory(hardware).make(op)`, which goes straight from the IR op to a node class: it tries the card's classes, most specific first, and makes the first whose `matches(op)` holds through its `from_ir`. There is no op-kind enum. A card-specific class (a V2 matmul, say) subclasses the shared one and takes its place in the card's tuple. The first implementation has one card and only the shared classes. |
-| Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
+| Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and concrete dataclasses derive from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. The set of types is open: a narrower op or a card-specific variant is a further subclass, and no code matches over the classes exhaustively. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
 | Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
 | Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives is its `stick`, set by the builder. |
-| Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the leaf node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules name ports, never operand indices. |
+| Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the concrete node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules name ports, never operand indices. |
 | Port facts | A `PortFact` set on each port, derived once by the builder and masked by the hardware's `facts`. Out-port facts come from the layout's element arrangement. In-port facts come from the edge's read layout, so a step that changes the layout changes them, and from the read itself (overlap, direct-read provenance). Rules keyed on a tensor property live here, not on node types. |
 | Layout | One `FixedTiledLayout` per node, on the node, as a `ComputedBuffer` holds it today, carrying its `SpyreTensorLayout`. A loop-carry update has none and names the storage it writes into. An in port holds no layout of its own: what a consumer needs is a restriction over its ports, and a mismatch is a step on the edge. Each step records the `FixedTiledLayout` and `PerCoreView` it writes, so an edge's read layout is its last step's. |
 | Memory | No `Buffer` class. Nodes and steps carry their own footprint, residency and offset, and placement works over both. |
@@ -1086,8 +1104,9 @@ and either justified or fixed.
 
 **Stage 1. Graph types.**
 - Add the dataclasses `SpyreOptimizationGraph`, the abstract `OpNode` and `ComputeNode`,
-  the leaf node types with their ports and `RESTRICTIONS` (`InputNode`, `PointwiseNode`,
-  `MatmulNode` with `k` and `n`, `ReductionNode`, `GatherNode`, `ScatterNode`),
+  the first concrete node types with their ports and `RESTRICTIONS` (`InputNode`,
+  `PointwiseNode`, `MatmulNode` with `k` and `n`, `ReductionNode`, `GatherNode`,
+  `ScatterNode`; more are added as rules are ported),
   `InPort`, `OutPort`, `DataEdge`, `Step`, `WorkSplit` and `Axis`, the enum
   `StepKind` with the `STEP_KINDS` table, and `PortFact`. `TileSpec` moves
   here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
@@ -1098,7 +1117,7 @@ and either justified or fixed.
   that the bridge pattern is the approach for more than one card: each node holds a
   card-side `OpCard`, chosen by the factory, with its restrictions and card-dependent
   behaviour. The comment points at "Subclass per card, or a bridge" in this plan, so
-  whoever adds a second card does not start subclassing per card. Each leaf class gets `matches` and `from_ir`; Stage 1 tests them on
+  whoever adds a second card does not start subclassing per card. Each node class gets `matches` and `from_ir`; Stage 1 tests them on
   hand-made IR ops, and Stage 2 runs them on real graphs. `config.hardware` selects it and defaults
   to `SPYRE_V1`.
 - The graph layer imports no solver, and a graph holds no `Hardware`.
