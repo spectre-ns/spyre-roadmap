@@ -25,6 +25,37 @@ plan is done:
 - a new accelerator card is a configuration, not new classes;
 - the optimizer is one pre-scheduling pass that plans a `GraphLowering` in place.
 
+## Builds on the table lowering, Stage 14
+
+This plan starts from torch-spyre with the CP-SAT table lowering
+([cpsat-table-lowering.md](cpsat-table-lowering.md)) merged through its Stage 14,
+"integration with the solver, the flag". What that gives this plan:
+
+- **One objective encoder for CP-SAT.** `lower_cost_with_tables(model, sym_map,
+  buffer_map, cost_expr, cap=config.cpsat_table_cap)` lowers a sympy cost expression
+  into exact element tables, linear sums and `lin_min`/`lin_max`, and raises
+  `TableLoweringError` on anything it cannot lower. `OrToolsFamily` encodes
+  `hardware.cost_model(graph)` with it, so the one-expression cost model above has an
+  exact CP-SAT encoding with no fractional-power workaround.
+- **Coarse tiling is priced.** With the tables, `linear_cost_only()` is `False`, so the
+  solve gets the cost expression when `auto_coarse_tiling` is on instead of solving
+  tilings unpriced. This plan's coarse-tiling decisions rely on that.
+- **A numpy core for table values** (`cost_expr_numpy.py`, from Stage 4), which the
+  cost function's helpers and SA's compiled score can share.
+
+What it does not settle, and how this plan handles it:
+
+- **The flag is off by default** after Stage 14 (`config.cpsat_table_lowering`). Until
+  it is on by default, `OrToolsFamily` keeps the printer (`cpsat_expr_printer`) for the
+  flag-off case, exactly as `_minimize_cost_expr` chooses between them after Stage 14.
+  Making the tables the default, and deleting the printer, is the table-lowering plan's
+  decision, not this one's.
+- **Objective units.** The tables' objective is `COST_SCALE` (1024) times the cost, and
+  the printer's is in cost units. The parity gate compares in cost units.
+- **Ordering.** Stages 1 to 6 of this plan do not touch the objective and can run
+  before table-lowering Stage 14 merges. Stage 7 (the cost from the hardware) and every
+  stage after it start once it has.
+
 ## Where each decision is made today
 
 Read from torch-spyre `main` at `2f4e8b5a` (2026-12-02). The pre-scheduling pipeline is
@@ -742,8 +773,8 @@ HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
   interface: there is no cost-model class and no per-term methods for a family to call.
   Spill traffic, copy-out traffic, relayout charges and the core-count tie-break are
   terms inside it, built by helpers private to the cost function. Every family encodes
-  that one expression (CP-SAT through `cpsat_expr_printer`, SA through its compiled
-  score), so the families cannot price a plan differently.
+  that one expression (CP-SAT through the table lowering, `lower_cost_with_tables`;
+  SA through its compiled score), so the families cannot price a plan differently.
 - **A new card is one `Hardware` value and one `NODE_CLASSES` row**, plus a cost function
   if its numbers differ and a node subclass for each op that differs.
 - **Steps follow the node pattern.** A card whose step footprints or constants differ
@@ -1181,6 +1212,8 @@ unit, device and zoo graphs: both sides `OPTIMAL` at an equal cost-expression va
 (`objective_ns`). A different plan at an equal cost is a tie and is only reported.
 A solve with no cost expression (placement-only, CP-SAT tiling cells) is compared
 exactly. Old and new run in one process for the comparison; there is no golden file.
+Both sides use the same `config.cpsat_table_lowering`, and objectives are compared in
+cost units (the tables' objective is `COST_SCALE` times the cost).
 
 ### Phase 1: the graph beside production
 
@@ -1321,8 +1354,10 @@ exactly. Old and new run in one process for the comparison; there is no golden f
   - the co-optimizing cost expression's per-bundle terms and relayout charges;
   - the core count, weighted so it only breaks ties.
 - The helpers that build each term are private to the cost function; nothing outside it
-  calls them. `Sym` names every symbol, and `cpsat_expr_printer` encodes the expression
-  by name.
+  calls them. `Sym` names every symbol, and the table lowering (`lower_cost_with_tables`,
+  table-lowering Stage 14) encodes the expression by name; the printer does while
+  `config.cpsat_table_lowering` is off.
+- Starts once table-lowering Stage 14 has merged (see "Builds on the table lowering").
 - `CoOptimizingAllocator` and `SaCoOptimizingSolver` take `hardware.cost_model(graph)`
   in place of the cost assembly they do today, which is deleted.
 - Proven by: the objective equals today's, solve for solve.
@@ -1347,6 +1382,10 @@ exactly. Old and new run in one process for the comparison; there is no golden f
     with copy-outs forced at cuts and the partial-reduction cut guard; in-place
     overwrite as an edge variable; LX prefetch reads between the prefetched input's
     view and the consumer's.
+  - Objective: `hardware.cost_model(graph)` lowered with `lower_cost_with_tables`, or
+    with the printer while `config.cpsat_table_lowering` is off, the same choice
+    `_minimize_cost_expr` makes after table-lowering Stage 14. A `TableLoweringError`
+    leaves the solve as that error, as it does there.
   - Every constraint is tagged with its rule in the model's provenance, and the table
     entries each rule pruned are recorded.
 - `OrToolsFamily.solve` places natively (2-D no-overlap) or by packing (a cumulative
