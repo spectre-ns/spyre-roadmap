@@ -86,7 +86,7 @@ The design has three parts.
   parameterized by the hardware, so each op becomes the node class for that card.
 - **A family encodes and solves.** One object per solver family, made for one hardware:
   - it applies the rules at every level (op, edge, op-op and graph);
-  - it records the boxes to place and consumes the cost model;
+  - it records the boxes to place and consumes the cost expression;
   - it solves the model and reads the plan back onto the graph.
 
 Plain data is a dataclass. Node types subclass `OpNode`, because their ports differ and a
@@ -588,7 +588,7 @@ classDiagram
         +rules: Rule
         +steps: frozenset~StepKind~
         +optimizations: Optimization
-        +cost_model: CostModel
+        +cost_model: Callable~SOG, sympy.Expr~
     }
     class Builder {
         +hardware: Hardware
@@ -599,11 +599,6 @@ classDiagram
         +hardware: Hardware
         +classes: tuple~type~
         +make(op) OpNode
-    }
-    class CostModel {
-        +objective(graph) sympy.Expr
-        +spill_cost(node) int
-        +cut_traffic(node) list~sympy.Expr~
     }
     class Rule {
         <<Flag>>
@@ -624,7 +619,6 @@ classDiagram
     Builder ..> SpyreOptimizationGraph : makes
     OpFactory --> Hardware : parameterized by
     OpFactory ..> OpNode : makes the card's class for each IR op
-    Hardware *-- CostModel : cost_model
     Hardware ..> Rule
     Hardware ..> Optimization
     Hardware ..> PortFact : the formats it has
@@ -726,7 +720,7 @@ SPYRE_V1 = Hardware(name="spyre_v1", cores=SPYRE_CORES, lx_bytes=SPYRE_LX_BYTES,
                     facts=~PortFact.NONE, rules=~Rule.NONE,
                     steps=frozenset({StepKind.COPY_OUT, StepKind.RESTICKIFY,
                                      StepKind.RELAYOUT}),
-                    optimizations=~Optimization.NONE, cost_model=SpyreCostModel())
+                    optimizations=~Optimization.NONE, cost_model=spyre_v1_cost)
 
 # Illustration only: a card that can transpose. Its matmul class is MatmulNodeV2.
 SPYRE_V2 = replace(SPYRE_V1, name="spyre_v2",
@@ -742,7 +736,14 @@ HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
 - **One `Hardware` per compile, passed explicitly.** `plan_allocation` hands the same
   value to the builder, the family and `check_decisions`. Nothing else looks one up, so
   the solve and the check cannot see different cards.
-- **A new card is one `Hardware` value and one `NODE_CLASSES` row**, plus a cost model
+- **The cost model is one sympy expression.** `hardware.cost_model(graph)` returns a
+  single `sympy.Expr` over named decision symbols, and that expression is the whole
+  interface: there is no cost-model class and no per-term methods for a family to call.
+  Spill traffic, copy-out traffic, relayout charges and the core-count tie-break are
+  terms inside it, built by helpers private to the cost function. Every family encodes
+  that one expression (CP-SAT through `cpsat_expr_printer`, SA through its compiled
+  score), so the families cannot price a plan differently.
+- **A new card is one `Hardware` value and one `NODE_CLASSES` row**, plus a cost function
   if its numbers differ and a node subclass for each op that differs.
 - **Steps stay a table.** If a card's step footprints or constants differ, a step table
   in `Hardware` follows the same pattern. It is not built until a card needs it.
@@ -906,7 +907,7 @@ sequenceDiagram
     participant P as plan_allocation
     participant G as SpyreOptimizationGraph
     participant F as Family
-    participant C as CostModel
+    participant C as hardware.cost_model
     participant IR as GraphLowering
 
     P->>G: Builder(hardware).build(lowering): nodes through OpFactory(hardware), edges, pinned fields
@@ -914,8 +915,8 @@ sequenceDiagram
     F->>F: op level: table, residency rules, sticks, each node's flags
     F->>F: edge and op-op level: restickify, relayout, copy-out, cuts, in-place overwrite
     F->>F: graph level: record the boxes to place
-    F->>C: hardware.cost_model.objective(graph)
-    C-->>F: sympy expression over named symbols
+    F->>C: hardware.cost_model(graph)
+    C-->>F: one sympy expression over named symbols
     F->>F: encode the objective by symbol name
     F-->>P: encoding
     P->>F: solve(encoding, settings)
@@ -1070,7 +1071,7 @@ Data edges carry no restrictions.
 | In-place overwrite | A variable on the edge: the consumer's output overwrites the producer's storage in LX. Allowed only when the read pattern is safe, with adjacent lifetimes, both resident, same layout and footprint, and at most one per op. The pair shares one offset. Safety is a property of the memory read pattern, not of the op kind. The first implementation keeps today's eligibility (`get_op_pointwise_inputs`, a read at the producer's index) so plans stay at parity, and "Future work" widens it. |
 | LX prefetch | Loading a graph input into LX once, ahead of its readers, so each reader avoids its own HBM read. The code calls this an input clone. Whether and where to prefetch is an optimization axis, and where that is decided is an implementation detail: the solve or a pre-solve pass. The first implementation decides it as today: `_eligible_clone_inputs` names the inputs read more than once that fit LX, and the solve chooses their residency and view. Output clones copy a value back to HBM, so they are not prefetches and keep their name. |
 | Optimizations | `hardware.optimizations` names the decision axes the solve may use. An axis that is off gets no variables, and `check_decisions` rejects a plan that uses it. |
-| Objective | A sympy expression from the hardware's cost model. The family's `encode` consumes it and encodes it into its own variables by symbol name, and an unknown name fails. More cores only break ties. |
+| Objective | One sympy expression, `hardware.cost_model(graph)`, with every term in it: spill and copy-out traffic, relayout charges, and the core count as a tie-break weighted below any traffic term. There is no cost-model class. The family's `encode` encodes the expression into its own variables by symbol name, and an unknown name fails. |
 | Placement | A family detail. CP-SAT places natively (offsets under a 2-D no-overlap) or by packing (a cumulative under a roof, then a first-fit packer; on overflow the roof comes down and the model is solved again). Annealing and MIP solvers pack. |
 | Families | One object per family encodes, solves and reads back; there is no separate encoder, backend or model hierarchy. `family_for(solver, hardware)` makes it for a card. The solver is chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own native model inside an `Encoding` record; CPMpy is future work. |
 | Pins | A decision is an optional field on its node or edge: `None` for the solve to decide, set by the builder at construction when it is pinned (`resident: bool \| None = None`, `resident=True`). There is no pin record, pin kind or wrapper type. The encoder makes a set field a constant, and `read_back` fills only `None` fields. The encoder's provenance records which fields arrived set. Values the encoder fixes to cut its search stay in the family's model. A value the builder pins must never be infeasible. |
@@ -1202,11 +1203,14 @@ and either justified or fixed.
 ### Phase 2: the OR-Tools and SA families, behind config
 
 **Stage 4. Cost model.**
-- `SpyreCostModel.objective(graph)`, held by the `SPYRE_V1` hardware, ports today's objective:
-  - `spill_cost`, with graph inputs and outputs discounted;
-  - `_cut_traffic_terms` for copy-outs;
+- `spyre_v1_cost(graph) -> sympy.Expr`, the `SPYRE_V1` hardware's `cost_model`, ports
+  today's objective into one expression. Its terms:
+  - spill traffic (today's `spill_cost`), with graph inputs and outputs discounted;
+  - copy-out traffic (today's `_cut_traffic_terms`);
   - the co-optimizing cost expression's per-bundle terms and relayout charges;
-  - cores, only to break ties.
+  - the core count, weighted so it only breaks ties.
+- The helpers that build each term are private to the cost function; nothing outside it
+  calls them.
 - `Sym` names every symbol, and `cpsat_expr_printer` encodes the expression by name.
 - Proven by: on the Stage 0 corpus, the objective equals today's, solve for solve.
 
@@ -1264,7 +1268,7 @@ and either justified or fixed.
   rules live in the relations, so every state the annealer visits is legal; nothing is
   priced as a penalty. `ENCODES`, `RULES`, `STEPS`, `OPTIMIZATIONS` and `coverage` work
   as for OR-Tools.
-- `score` compiles the cost model's sympy objective once, by symbol name, into the
+- `score` compiles the cost expression once, by symbol name, into the
   integer fixed-point evaluator `_build_score_fn` makes today. An unknown name fails,
   as in the OR-Tools encoder.
 - `SAFamily.solve` keeps today's moves (reorder, division flip, region
