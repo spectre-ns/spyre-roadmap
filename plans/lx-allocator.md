@@ -74,6 +74,9 @@ The design has three parts.
   - Each kind of op is a dataclass subclass of `OpNode` that carries its own ports and the
     fields its restrictions read. Its restrictions are a frozen class attribute. A card
     whose op differs gets its own subclass, such as a V2 matmul.
+  - **The node types are not an exhaustive set.** The plan names the ones its rules
+    need so far; more are added as subclasses, and no code assumes it has seen them
+    all (see "Nodes and ports").
 - **The hardware describes the card.** A frozen `Hardware` holds everything that differs
   between accelerator cards: the sizes, the formats, the rules that vary by card, the
   steps the card can perform, the optimizations the solve may use, and the cost model.
@@ -628,7 +631,7 @@ classDiagram
 ```
 
 **From an IR op straight to a node type.** There is no op-kind enum between the two.
-Each leaf node class says which IR ops it represents and how to read one:
+Each node class says which IR ops it represents and how to read one:
 
 - `matches(op)` is a classmethod that tests an IR op with the predicates codegen uses.
   `MatmulNode.matches` tests for a reduction in `MATMUL_REDUCTION_OPS`,
@@ -1051,7 +1054,7 @@ Data edges carry no restrictions.
 | Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It makes each node with `OpFactory(hardware).make(op)`, which goes straight from the IR op to a node class: it tries the card's classes, most specific first, and makes the first whose `matches(op)` holds through its `from_ir`. There is no op-kind enum. A card-specific class (a V2 matmul, say) subclasses the shared one and takes its place in the card's tuple. The first implementation has one card and only the shared classes. |
 | Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and concrete dataclasses derive from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. The set of types is open: a narrower op or a card-specific variant is a further subclass, and no code matches over the classes exhaustively. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
 | Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
-| Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives is its `stick`, set by the builder. |
+| Graph inputs | `InputNode`s with an out port and no in ports. How an input arrives is its `stick`, set by the builder. |
 | Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the concrete node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules name ports, never operand indices. |
 | Port facts | A `PortFact` set on each port, derived once by the builder and masked by the hardware's `facts`. Out-port facts come from the layout's element arrangement. In-port facts come from the edge's read layout, so a step that changes the layout changes them, and from the read itself (overlap, direct-read provenance). Rules keyed on a tensor property live here, not on node types. |
 | Layout | One `FixedTiledLayout` per node, on the node, as a `ComputedBuffer` holds it today, carrying its `SpyreTensorLayout`. A loop-carry update has none and names the storage it writes into. An in port holds no layout of its own: what a consumer needs is a restriction over its ports, and a mismatch is a step on the edge. Each step records the `FixedTiledLayout` and `PerCoreView` it writes, so an edge's read layout is its last step's. |
