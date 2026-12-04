@@ -55,11 +55,11 @@ now follow the code:
 - **`is_output_stick_aligned_for_entry` is gone.** `indirect_forbidden_split_syms`
   keeps a partial-last-stick entry dim unsplit for gathers and scatters alike, with no
   exception for a padded gather output.
-- **`collect_work_division_constraints` runs sixteen constraint functions**, eight more
-  than Stage 3 named.
+- **`collect_work_division_constraints` runs sixteen constraint functions.** Stage 6
+  moves each of them, one PR at a time.
 
 The three places a stick rule can live (`propagate_layouts`, `optimize_restickify` and
-`op_spec_validation`) are unchanged, and so are the solver classes Stage 13 deletes.
+`op_spec_validation`) are unchanged, and so are the solver classes Stage 10 deletes.
 
 ## Design
 
@@ -170,7 +170,7 @@ proven infeasible or the time ran out first, the LX plan fails, not the compile:
   (`divide_deferred_ops`), so no op reaches codegen undivided.
 
 Today's greedy re-plan in `scratchpad_planning` stays while the old path is the default
-and goes in Stage 13. SA stays as a family a user can select; it is not a fallback.
+and goes in Stage 10. SA stays as a family a user can select; it is not a fallback.
 
 ### Alternative considered: planning directly on the `GraphLowering`
 
@@ -232,12 +232,12 @@ SOG is kept thin:
 - A node keeps its op's buffer name, and `apply_plan` resolves by name. It first asserts
   that the `GraphLowering`'s op names and order are the graph's.
 - Build, solve and apply run inside one pass, so no other pass can run in between.
-- Phase 1 is the drift test: `check_decisions` runs over the plans today's allocator
+- Stages 2 and 3 are the drift test: `check_decisions` runs over the plans today's allocator
   commits, and a fact the builder copied wrongly shows up as a report.
 - A rule is ported only when its family needs it as data. Until then the builder may
   record the old function's result on the node as a split domain.
 
-**Verdict.** Keep the SOG. Revisit if Phase 1 cannot reach zero reports without the
+**Verdict.** Keep the SOG. Revisit if Stage 3 cannot reach zero reports without the
 builder mirroring facts that no rule reads, because that is the sign the copy is carrying
 the `GraphLowering`'s structure and not the plan's.
 
@@ -318,7 +318,7 @@ or wrapper type.
 
 | decision field | owner | the builder sets it from |
 |---|---|---|
-| `stick` | node | graph-input arrival; through Stage 10, every op's stick as `propagate_spyre_tensor_layouts` fixed it |
+| `stick` | node | graph-input arrival; until Stage 11, every op's stick as `propagate_spyre_tensor_layouts` fixed it |
 | `work_split` | compute node | `spyre_hint(work_div=...)`, `plan_sharded_hbm`, span floors, and any op divided before the solve |
 | `tiling` | compute node | `for_each_tile` loops and span-overflow tiling |
 | `resident`, `offset` | node or step | committed-mode replays; no user hint sets them today |
@@ -881,7 +881,7 @@ copy-out before a relayout moves data to HBM that a relayout could have kept in 
   legal permutations per edge, priced by the cost expression like any other choice.
 - The cross-frame hazard (a restickify may not read a core-sliced resident source) is
   `Restickify.accepts`, so it is an order constraint rather than a separate rule.
-- **Parity.** Through Phase 2 the builder sets every `position` to today's order
+- **Parity.** Until Stage 11 the builder sets every `position` to today's order
   (copy-out, restickify, relayout), so plans stay comparable. Stage 11 leaves `position`
   as `None` along with the stick.
 
@@ -1164,64 +1164,64 @@ Data edges carry no restrictions.
 
 ## Stages
 
-Each stage is its own PR on `main` and leaves the full suite green. Through Phase 1, and
-in Phase 2 wherever the rules agree with today's, the CP model stays byte-identical and
-the committed plans stay identical. Any other difference is listed by rule in its PR
-and either justified or fixed.
+The refactor changes the production path one step at a time. There is no second
+allocator behind config and no default flip: each stage is its own PR on `main`, is on
+by default when it merges, and leaves the full suite green. Only Stage 11, which changes
+what a plan can contain, is behind a config flag.
 
-### Phase 1: the graph and the check, no change to the solve
+The seams are the ones today's allocator already has. `ScratchpadAllocator.plan_allocation`
+is a template method with fixed steps and overridable hooks (`_prepare_buffers`,
+`_solve`, `_finalize_lx_relayout_allocation`, `_post_solve`, `_push_allocation`), and
+`select_allocator` is the one place that maps config to a solver. Each stage swaps
+hooks for their SOG counterparts and deletes what they replace in the same PR, so old
+and new code for one job never live side by side for long.
 
-**Stage 0. Harness and baseline.**
-- A device-free equivalence harness solves deterministically: one worker, seed 0, a
-  deterministic time budget and no wall-clock limit.
-- For each solve it records the model proto, status, objective and decisions. After
-  `_push_allocation` it also records the committed plan: inserted clones, relayout ops,
-  addresses, divisions and spill reasons.
-- The corpus is:
-  - the unit-test solves;
-  - the synthetic co-optimization graphs;
-  - captures from the zoo at default and `AUTO_COARSE_TILING=1`, with one forced solve
-    failure to cover the fallback;
-  - every `layout_solver` × `co_optimizing_lx_planning` combination.
-- No production code changes in this stage.
+**Parity gate.** A stage that should not change plans is proven by the solves on the
+unit, device and zoo graphs: both sides `OPTIMAL` at an equal cost-expression value
+(`objective_ns`). A different plan at an equal cost is a tie and is only reported.
+A solve with no cost expression (placement-only, CP-SAT tiling cells) is compared
+exactly. Old and new run in one process for the comparison; there is no golden file.
+
+### Phase 1: the graph beside production
 
 **Stage 1. Graph types.**
 - Add the dataclasses `SpyreOptimizationGraph`, the abstract `OpNode` and `ComputeNode`,
   the first concrete node types with their ports and `RESTRICTIONS` (`InputNode`,
   `PointwiseNode`, `MatmulNode` with `k` and `n`, `ReductionNode`, `GatherNode`,
-  `ScatterNode`; more are added as rules are ported),
-  `InPort`, `OutPort`, `DataEdge`, `WorkSplit` and `Axis`, the abstract `Step` with
-  `CopyOut`, `Restickify` and `Relayout`, and `PortFact`. `TileSpec` moves
-  here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
-  `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
+  `ScatterNode`; more are added as rules are ported), `InPort`, `OutPort`, `DataEdge`,
+  `WorkSplit` and `Axis`, the abstract `Step` with `CopyOut`, `Restickify` and
+  `Relayout`, and `PortFact`. `TileSpec` moves here from `scratchpad/plan_solver.py`.
+  Layouts are torch-spyre's own `FixedTiledLayout` and `SpyreTensorLayout`, not a new
+  type.
 - Add `Hardware`, `OpFactory`, `NODE_CLASSES` and the `SPYRE_V1` hardware, whose row is
-  the shared classes.
+  the shared classes. `config.hardware` selects it and defaults to `SPYRE_V1`. Each node
+  class gets `matches` and `from_ir`; this stage tests them on hand-made IR ops, and
+  Stage 2 runs them on real graphs.
 - `OpFactory`, `NODE_CLASSES` and `restrictions(node)` each carry a code comment saying
   that the bridge pattern is the approach for more than one card: each node holds a
   card-side `OpCard`, chosen by the factory, with its restrictions and card-dependent
   behaviour. The comment points at "Subclass per card, or a bridge" in this plan, so
-  whoever adds a second card does not start subclassing per card. Each node class gets `matches` and `from_ir`; Stage 1 tests them on
-  hand-made IR ops, and Stage 2 runs them on real graphs. `config.hardware` selects it and defaults
-  to `SPYRE_V1`.
+  whoever adds a second card does not start subclassing per card.
 - The graph layer imports no solver, and a graph holds no `Hardware`.
 - Unit tests cover: each IR op shape maps to the intended class, an op no class matches
   is reported, each card's tuple is the shared one with subclasses swapped in, a test
-  card that swaps one class changes only the nodes of that class, typed ports and `in_ports()`, a carry update
-  with no layout, `graph.data_edges` in topological order, lifetimes, an edge's read
-  layout after its steps, and a pinned field left as it was by
-  `read_back`.
+  card that swaps one class changes only the nodes of that class, typed ports and
+  `in_ports()`, a carry update with no layout, `graph.data_edges` in topological order,
+  lifetimes, an edge's read layout after its steps, and a pinned field left as it was
+  by `read_back`.
+- Production: unchanged. Nothing calls the new types yet.
 
-**Stage 2. Builder.**
+**Stage 2. Builder, run in production.**
 - `Builder(hardware).build(lowering)` makes one node per leaf op of the
   `GraphLowering`, reading the flat view of `graph.operations` so a `LoopNode`'s body
-  ops become nodes with a `loop_path`. `OpFactory(hardware).make(op)` picks each op's node class
-  with the same predicates codegen uses and builds the node, and the nodes stay in op
-  order. It calls the helpers the passes call and
-  re-implements none.
+  ops become nodes with a `loop_path`. `OpFactory(hardware).make(op)` picks each op's
+  node class with the same predicates codegen uses, and the nodes stay in op order. It
+  calls the helpers the passes call and re-implements none.
 - A `MutationLayoutSHOULDREMOVE` op that is a declared loop-carry update becomes a node
   with no layout and `writes_into` set. Any other mutation stays out of LX, as today.
-- It binds each operand to its node type's in port, works out each port's axis-to-dim map once
-  from the read's index expression, and connects data edges from out port to in port.
+- It binds each operand to its node type's in port, works out each port's axis-to-dim
+  map once from the read's index expression, and connects data edges from out port to
+  in port.
 - It derives each port's facts, masked by `hardware.facts`: `QFP8WT` and `STAGGERED_EA`
   from the layout's element arrangement, `OVERLAPPING_READ` from the read's coordinates
   (`overlapping_coordinate_extents`), and `DIRECT_READ_SOURCE` from a staged copy's
@@ -1229,115 +1229,138 @@ and either justified or fixed.
 - It sets the pinned decision fields (see the table under "Graph") and leaves the rest
   `None`:
   - `stick`: graph-input arrival, and every op's stick as `propagate_layouts` fixed it;
-  - `pinned` on a step: restickifies the pre-pass inserted;
+  - `pinned` and `position` on a step: restickifies the pre-pass inserted, in today's
+    step order;
   - `work_split`: hints, `plan_sharded_hbm` splits, span floors, and every op that
     reaches planning divided. An op `defer_work_division` left undivided stays `None`;
   - `tiling`: `for_each_tile` loops and span-overflow tiling;
   - `in_place`: loop-carry updates;
   - `deferred_write`: `validated_drain_plans`.
-- The pinned sticks keep Phases 1–2 at parity: `apply_plan` then never changes a layout,
-  and Stage 11 lifts them.
-- Build from the allocator's full record list, never from a solver's filtered view.
+- The pinned sticks and step positions keep every stage before 11 at parity:
+  `apply_plan` never changes a layout or a step order until then.
+- Production: `scratchpad_planning` builds the graph on every compile, before the
+  allocator runs. The graph is not yet read by anything, so plans are unchanged; the
+  stage adds only build time, which is measured.
 
-**Stage 3. Restrictions and the check.**
+**Stage 3. The check, reporting in production.**
 - Add `Restriction`, `Rule`, `Optimization`, `ALWAYS`, the residency rules,
   `splits_while_stuck`, `stick_tables`, `check_decisions(graph, hardware)` and
   `coverage(family, hardware)`.
 - Confirm which of today's always-on rules are card properties (`Rule`) and which are
-  arithmetic (`ALWAYS`).
-- They take over these rules from today's code:
-  - `work_division_constraints.py`: `coordinate_mask_blocked_vars` becomes
-    `PADDED_REDUCTION_UNSPLIT`, and each other op-specific constraint function becomes
-    a flag in the `RESTRICTIONS` of the node types it applies to, with its data taken from the
-    node's facts.
-    Examples are the qfp8wt K split domain, `plain_reduction_k_split_domains` and
-    `reduction_window_blocked_vars`;
+  arithmetic (`ALWAYS`). The check starts with the always-on rules
+  (`WorkDivisionContext.is_legal`, `ResidencyChecks`, `check_in_place_parent_is_read`,
+  the core budget, LX fit and overlap). Each op rule joins it in Stage 6, when it moves.
+- A temporary `read_back` decodes today's allocation (`LifetimeBoundBuffer`,
+  `ChosenRelayout`, the committed divisions) onto the graph, so the check judges the
+  plan today's solve produced. It is deleted when the last solver becomes a family
+  (Stage 9).
+- Production: `check_decisions` runs on every plan and logs what it finds. It never
+  fails a compile in this stage.
+- **Phase 1 exit:** across the unit and device suites and the zoo, `check_decisions`
+  reports nothing, or every report traces to a real bug that gets an issue.
+
+### Phase 2: production moves onto the graph, one hook at a time
+
+**Stage 4. The write side: `apply_plan`.**
+- `apply_plan(graph, lowering)` first asserts that the `GraphLowering`'s leaf op names,
+  in order, equal the graph's node names. It then inserts each edge's steps by
+  `position` (pinned steps already exist), commits divisions, LX views and offsets
+  through `GraphEditor`, in place.
+- It replaces `_push_allocation`, `commit_divisions` and `commit_lx_views`, which are
+  deleted. The allocator's `_push_allocation` hook becomes: Stage 3's `read_back`,
+  `check_decisions`, then `apply_plan`.
+- `check_decisions` now raises `RuleViolation`: every plan production commits goes
+  through the graph and the check.
+- `LxContextSwitchingPass` runs after `apply_plan`, unchanged.
+- Proven by: the parity gate, and the committed plans (inserted ops, divisions,
+  addresses) equal before and after on the suites.
+
+**Stage 5. The read side: solvers fed from the graph.**
+- `_prepare_buffers`, `_division_map` and the relayout-candidate collection build
+  `CoreDivisionBuffer`, `RelayoutCopyBuffer` and the relayout candidates from nodes and
+  edges, not from the `GraphLowering`. The solvers themselves do not change.
+- The allocator now reads the `GraphLowering` only through the builder and writes it
+  only through `apply_plan`.
+- Proven by: the parity gate.
+
+**Stage 6. The rules, one PR each.**
+- Each PR moves one rule from where it lives today into a node class's `RESTRICTIONS`
+  (with its data in the node's fields and port facts) or into a port fact, makes the
+  enumerator (`enumerate_work_division_candidates`) and the CP-SAT posts read it from
+  there through `splits_while_stuck`, adds it to `check_decisions`, and deletes the old
+  function in the same PR.
+- The rules, each its own PR:
+  - `coordinate_mask_blocked_vars` becomes `PADDED_REDUCTION_UNSPLIT`;
   - `indirect_access_split_domains` (`indirect_forbidden_split_syms`) becomes
-    `INDIRECT_ACCESS`. The flag reads its shared-table dims from the node's `table` or
-    `dest` port and its partial-stick entry dims from its `index` port;
-  - the rules keyed on a tensor property become port-fact rules:
-    `qfp8wt_split_domains` (`QFP8WT`), `overlapping_window_split_domains`
-    (`OVERLAPPING_READ`) and `direct_read_source_stick_split_domains`
-    (`DIRECT_READ_SOURCE`). `qfp8wt_matmul_k_split_domains` becomes
-    `ENCODED_K_UNSPLIT`, a node flag that reads its ports' facts;
-  - `_matmul_layouts` becomes `MATMUL_STICKS`;
-  - `_multi_arg_pointwise_layouts` and `_check_stick_all_same` become
-    `POINTWISE_STICKS`;
-  - `WorkDivisionContext.is_legal`, `ResidencyChecks` and
-    `check_in_place_parent_is_read` become always-on rules or `Rule` flags.
-- **The rest of `collect_work_division_constraints`.** It runs sixteen functions at
-  `2f4e8b5a`, and the list above names eight. The others (`conv_spatial_blocked_vars`,
-  `coarse_tile_local_dim_split_domains`, `aligned_ownership_split_domains`,
-  `restickify_padding_blocked_vars`, `topk_split_domains` and the three
-  `keep_by_index_*` functions) move the same way: an op-specific one lands in the
-  `RESTRICTIONS` and fields of the node subclass for that op, and one keyed on a tensor
-  becomes a port fact. Where no subclass fits yet, as for top-k, the port adds one,
-  matched by the factory ahead of the broad class it narrows. The node types this plan
-  names are the ones its rules need so far, not a complete list.
-- `check_decisions` runs on every plan today's solve commits. It reports but never
-  fails a compile.
-- **Phase 1 exit:** across the unit and device suites, `check_decisions` reports nothing,
-  or every report traces to a real bug that gets an issue.
+    `INDIRECT_ACCESS`, reading its shared-table dims from the node's `table` or `dest`
+    port and its partial-stick entry dims from its `index` port;
+  - `qfp8wt_split_domains`, `overlapping_window_split_domains` and
+    `direct_read_source_stick_split_domains` become the `QFP8WT`, `OVERLAPPING_READ`
+    and `DIRECT_READ_SOURCE` port-fact rules;
+  - `qfp8wt_matmul_k_split_domains` becomes `ENCODED_K_UNSPLIT`, a node flag that reads
+    its ports' facts;
+  - `plain_reduction_k_split_domains`, `reduction_window_blocked_vars`,
+    `conv_spatial_blocked_vars`, `coarse_tile_local_dim_split_domains`,
+    `aligned_ownership_split_domains`, `restickify_padding_blocked_vars`,
+    `topk_split_domains` and the three `keep_by_index_*` functions, each into the node
+    subclass for its op or a port fact. Where no subclass fits yet, as for top-k, the
+    PR adds one, matched by the factory ahead of the broad class it narrows.
+- When the last one moves, `collect_work_division_constraints` is deleted.
+- The stick rules (`_matmul_layouts`, `_multi_arg_pointwise_layouts`,
+  `_check_stick_all_same`) become `MATMUL_STICKS` and `POINTWISE_STICKS` and join the
+  check here, but `propagate_layouts` still chooses sticks with the old functions until
+  Stage 11. This is the one rule that exists twice for a while, and the check keeps the
+  two in agreement.
+- Proven by: the parity gate on each PR.
 
-### Phase 2: the OR-Tools and SA families, behind config
-
-**Stage 4. Cost model.**
-- `spyre_v1_cost(graph) -> sympy.Expr`, the `SPYRE_V1` hardware's `cost_model`, ports
-  today's objective into one expression. Its terms:
+**Stage 7. The cost from the hardware.**
+- `spyre_v1_cost(graph) -> sympy.Expr`, the `SPYRE_V1` hardware's `cost_model`, builds
+  today's objective as one expression from the graph. Its terms:
   - spill traffic (today's `spill_cost`), with graph inputs and outputs discounted;
   - copy-out traffic (today's `_cut_traffic_terms`);
   - the co-optimizing cost expression's per-bundle terms and relayout charges;
   - the core count, weighted so it only breaks ties.
 - The helpers that build each term are private to the cost function; nothing outside it
-  calls them.
-- `Sym` names every symbol, and `cpsat_expr_printer` encodes the expression by name.
-- Proven by: on the Stage 0 corpus, the objective equals today's, solve for solve.
+  calls them. `Sym` names every symbol, and `cpsat_expr_printer` encodes the expression
+  by name.
+- `CoOptimizingAllocator` and `SaCoOptimizingSolver` take `hardware.cost_model(graph)`
+  in place of the cost assembly they do today, which is deleted.
+- Proven by: the objective equals today's, solve for solve.
 
-**Stage 5. `OrToolsFamily.encode`, op level.**
-- The encoder builds today's work-division table (`enumerate_work_division_candidates`),
-  with coarse tilings in the same table when enabled.
-- Residency rules are applied while the table is built.
-- Sticks are variables, or constants where pinned.
-- Each node's flags are posted: conditional splits under their stick literal, and
-  stick tables as table constraints.
-- Every constraint is tagged with its rule in the model's provenance, and the table
-  entries each rule pruned are recorded.
-- Proven by: an empty proto diff against today's model wherever the rules agree.
-
-**Stage 6. `OrToolsFamily.encode`, edge and op-op level.**
-- **Restickify** is forced where the read stick differs, or pinned.
-- **Cross-frame hazard.** A restickify may not read a core-sliced resident source
-  unless a relayout comes first. This is `Restickify.accepts`, posted over each edge's
-  order table; today's `_restickify_barrier` enforces it.
-- **Step order** is a table of the legal permutations per edge, filtered by each step's
-  `accepts`. Through Phase 2 the builder pins today's order.
-- **Relayout** options are a table over source layout, producer reduction split and
-  destination layout, including completed-reduction routes
-  (`derive_completed_reduction_routes`). Relayouts are allowed inside a tile when both
-  ends share a nest, never across a cut.
-- **Cuts and copy-outs.** Cuts are derived through a running nest id that steps at each
-  cut, with tile alignment on every edge inside a run and copy-outs forced at cuts.
-  - A tiled op's live range starts at its nest's start, a solve decision as in today's
-    `_add_nest_starts`.
-  - The partial-reduction cut guard is an always-on rule.
-- **In-place overwrite** is a variable on the edge.
-- **LX prefetch reads** are constraints between the prefetched input's view and the consumer's.
-
-**Stage 7. Families and placement.**
-- Add the `Family` and `Encoding` protocols, `OrToolsModel`, `OrToolsFamily` and `family_for(solver,
-  hardware)`, which looks the class up in `FAMILIES` by a `config.layout_solver` value
-  and makes it for the hardware.
-- `OrToolsFamily.solve` places in one of two modes, set by its `placement` field from a
-  config option:
-  natively, under a 2-D no-overlap, or by packing (a cumulative under a roof, then
-  first-fit in several orders, lowering the roof on overflow).
-  - An in-place pair packs as one box.
+**Stage 8. `OrToolsFamily`, made from today's CP-SAT solver in place.**
+- Add the `Family` and `Encoding` protocols, `OrToolsModel`, `OrToolsFamily` and
+  `family_for(solver, hardware)`, which looks the class up in `FAMILIES` by the
+  `config.layout_solver` value.
+- The model building in `ilp_solver_ortools.py` (`CpSatLayoutSolver` and its buffer
+  wrappers) moves into `OrToolsFamily.encode`, which reads the graph and returns an
+  `OrToolsModel`. It is a move, not a rewrite: the same variables, tables and posts,
+  now keyed by node and edge.
+  - Op level: today's work-division table, with coarse tilings in it when enabled;
+    residency rules applied while it is built; sticks as constants (pinned until
+    Stage 11); each node's flags posted, conditional splits under their stick literal.
+  - Edge and op-op level: restickify where the read stick differs or pinned; the step
+    order as a table of the legal permutations per edge, filtered by each step's
+    `accepts` (pinned to today's order until Stage 11); relayout options over source
+    layout, producer reduction split and destination layout, including
+    completed-reduction routes (`derive_completed_reduction_routes`), inside a tile
+    when both ends share a nest and never across a cut; cuts through a running nest id,
+    with copy-outs forced at cuts and the partial-reduction cut guard; in-place
+    overwrite as an edge variable; LX prefetch reads between the prefetched input's
+    view and the consumer's.
+  - Every constraint is tagged with its rule in the model's provenance, and the table
+    entries each rule pruned are recorded.
+- `OrToolsFamily.solve` places natively (2-D no-overlap) or by packing (a cumulative
+  under a roof, then first-fit, lowering the roof on overflow), set by its `placement`
+  field. An in-place pair packs as one box. `read_back` decodes the solution onto the
+  graph.
+- The allocator's `_solve` hook calls the family, so production runs it from this PR
+  on. `CpSatLayoutSolver` is deleted.
 - `SolveSettings` carries the time limit, workers and opt-in determinism.
+- Proven by: the parity gate.
 
-**Stage 8. `SAFamily`, today's SA co-optimizer as a family.**
-- `SAFamily.encode` builds an `AnnealModel`, its own `Encoding`, not a CP model. It ports what
-  `SaCoOptimizingSolver` builds today:
-  - per node, a division source over the same work-division table as Stage 5
+**Stage 9. `SAFamily`, made from today's SA co-optimizer in place.**
+- `SaCoOptimizingSolver` becomes `SAFamily`. `encode` builds an `AnnealModel`:
+  - per node, a division source over the same work-division table as Stage 8
     (`_MenuDivisions`), or drawn tilings when coarse tiling is on
     (`_GeneratedDivisions`);
   - per data edge, a relation between producer and consumer divisions
@@ -1347,86 +1370,56 @@ and either justified or fixed.
 - The rules come from the same data as the OR-Tools encoder (`splits_while_stuck`,
   `stick_tables`, the always-on rules). Unconditional rules prune the domains and edge
   rules live in the relations, so every state the annealer visits is legal; nothing is
-  priced as a penalty. `ENCODES`, `RULES`, `STEPS`, `OPTIMIZATIONS` and `coverage` work
-  as for OR-Tools.
-- `score` compiles the cost expression once, by symbol name, into the
-  integer fixed-point evaluator `_build_score_fn` makes today. An unknown name fails,
-  as in the OR-Tools encoder.
-- `SAFamily.solve` keeps today's moves (reorder, division flip, region
-  recolor), the Metropolis test, best-seen from the seed state, and a seeded `Random`,
-  so a run is reproducible.
-- Registered in `FAMILIES` under its own `config.layout_solver` value.
-- Proven by: on the Stage 0 corpus with the same seed, the plans equal today's
-  `SaCoOptimizingSolver` plans wherever the rules agree, and `check_decisions` passes
-  on every one.
+  priced as a penalty.
+- `score` compiles the cost expression once, by symbol name, into the integer
+  fixed-point evaluator `_build_score_fn` makes today. `solve` keeps today's moves, the
+  Metropolis test, best-seen from the seed state, and a seeded `Random`.
+- The allocator's `_solve` hook calls the family. Stage 3's temporary `read_back` from
+  today's allocation types is deleted: both families now read back natively.
+- Proven by: with the same seed, the plans equal today's `SaCoOptimizingSolver` plans,
+  and `check_decisions` passes on every one.
 
-**Stage 9. `plan_allocation` and `optimize`.**
-- `plan_allocation(lowering)` builds the graph and calls `optimize`, which runs
-  encode → solve, then `read_back` → `check_decisions`; `apply_plan` then plans the
-  `GraphLowering` in place. Until Stage 10, `apply_plan` calls today's
-  `_push_allocation` path.
-- **A solve with no plan**, proven infeasible or out of time, warns with the reason and
-  the ops with user hints and calls `plan_nothing`: every buffer in HBM, deferred ops
-  divided, nothing decoded or applied. There is no fallback family.
-- **A failed check** raises `RuleViolation`.
-- **Phase 2 exit**, with each new family selected in turn:
-  - the unit and device suites pass;
-  - HBM traffic is no worse than today's on the suites and the zoo:
-    `CoOptimizingAllocator` for OR-Tools, `SaCoOptimizingSolver` for SA, including
-    committed mode (every division pinned);
-  - planning time on the zoo stays within run-to-run noise of today's.
+### Phase 3: collapse, then sticks in the solve
 
-### Phase 3: apply, sticks in the solve, switch-over
+**Stage 10. Collapse the allocator.**
+- With every hook now SOG code, `ScratchpadAllocator` and `CoOptimizingAllocator`
+  reduce to `plan_allocation(lowering) -> None`, and `select_allocator` to
+  `family_for`. Placement-only planning is the same model with every division pinned.
+- There is no fallback: a solve with no plan, proven infeasible or out of time, warns
+  with the reason and the ops with user hints and calls `plan_nothing` (every buffer in
+  HBM, deferred ops divided).
+- Deleted: `ScratchpadAllocator`, `CoOptimizingAllocator`, `MemoryPlanSolver`,
+  `CoreDivisionLayoutSolver`, `GreedyLayoutSolver`, `FirstFitLayoutSolver`,
+  `BestFitLayoutSolver`, `ExhaustiveSearchSolver`, `SimulatedAnnealingLayoutSolver`
+  and the `SolveError` re-plan in `scratchpad_planning`. First-fit lives on inside the
+  families that pack.
+- Before this PR, measure on the zoo how often a solve ends with no plan today, since
+  the greedy re-plan no longer catches it.
+- Proven by: the parity gate, and HBM traffic and planning time on the zoo no worse
+  than before the stage.
 
-**Stage 10. Apply.**
-- `apply_plan(graph, lowering)` first asserts that the `GraphLowering`'s leaf op names,
-  in order, equal the graph's node names. It then inserts each edge's steps by `position`
-  (pinned steps already exist), commits divisions, LX views and offsets through
-  `GraphEditor`, in place. This replaces `_push_allocation`,
-  `commit_divisions` and `commit_lx_views`.
-- `LxContextSwitchingPass` runs after `apply_plan`, unchanged.
-
-**Stage 11. Sticks in the solve.**
-- The builder leaves `stick` as `None`, except for graph inputs, and keeps the pre-pass
-  restickifies as pinned steps. The solver then chooses each op's stick and places the restickifies it needs. In
-  OR-Tools a stick is a variable; in SA it joins each node's domain, so a division flip
-  can change it and the edge relations force the restickifies.
-- This requires these things:
+**Stage 11. Sticks and step order in the solve, behind a flag.**
+- The one stage behind config, because it changes what a plan can contain and so
+  cannot be shown at parity. With the flag on, the builder leaves `stick` as `None`
+  (except for graph inputs) and each step's `position` as `None`, and keeps the
+  pre-pass restickifies as pinned steps. The solver chooses each op's stick, places the
+  restickifies it needs and orders each edge's steps. In OR-Tools a stick is a variable;
+  in SA it joins each node's domain.
+- This requires:
   - **a design, made before the stage starts, for the passes between stick choice and
     planning**: restickify insertion, EA shuffle, the indirect-access layout and the
     padding inserts depend on the stick, and run before the solve today. Either they
     run again after `apply_plan`, or the solve models what they do;
   - `propagate_layouts` accepts a stick decided by the solve;
   - codegen accepts layouts decided after LX planning;
-  - the Stage 6 cross-frame hazard holds;
-  - the builder leaves each step's `position` as `None`, so the solve also orders the
-    steps it places;
   - a restickify's compute time is accounted for;
   - port facts that come from a layout become conditional on the layout the solve
     picks, posted under its literal like the stick rules.
-- The restickify pre-pass stays as the source of pinned steps.
-- `elide_proven_read_copies` goes, because a restickify is never present where the
-  sticks agree.
-
-**Stage 12. Default flip.**
-- Run the old and new paths side by side on CI models, comparing traffic, planning time
-  and correctness, then make the new optimizer the default.
-
-**Stage 13. Deletions.**
-- `ScratchpadAllocator` and `CoOptimizingAllocator`, whose role `plan_allocation`
-  takes over. Joint division and placement is the only mode, and placement-only is the same
-  model with every division pinned.
-- `MemoryPlanSolver`, `CoreDivisionLayoutSolver` and `CpSatLayoutSolver`.
-- `GreedyLayoutSolver`, `FirstFitLayoutSolver`, `BestFitLayoutSolver` and
-  `ExhaustiveSearchSolver`. First-fit lives on inside the backends that pack.
-- `SimulatedAnnealingLayoutSolver` and `SaCoOptimizingSolver`, whose role the SA
-  family takes over. Placement-only annealing is the SA family with every division
-  pinned.
-- The `SolveError` re-plan in `scratchpad_planning`.
-- The stick rules now held once in the flags: `_matmul_layouts`,
-  `_multi_arg_pointwise_layouts` and `_check_stick_all_same`.
-- **Phase 3 exit:** the optimizer is the default, and the replaced solvers and the
-  duplicated rules are gone.
+- When the flag is the default, after comparing traffic, planning time and correctness
+  on CI models, the old stick rules (`_matmul_layouts`, `_multi_arg_pointwise_layouts`,
+  `_check_stick_all_same`) and `elide_proven_read_copies` are deleted, and the flag goes.
+- **Exit:** the stick rules exist once, in the flags, and the solve decides sticks and
+  step order.
 
 ## Future work
 
@@ -1506,14 +1499,14 @@ descriptions and the families without changing them.
   final SuperDSC can drift from the plan. `SpyreOptimizationGraph` gives one representation
   of the plan that does not depend on the solving method, which is what such a check can
   compare against. It would report drift without failing the compile, as `check_decisions`
-  does in Phase 1.
+  does in Stage 3.
 
 ## Verification
 
-- **Every stage:** the Stage 0 harness, comparing proto, decisions and committed plans
-  between the stage's parent and the change. Baselines are re-recorded after every
-  rebase.
-- **From Stage 3:** `check_decisions` runs on every plan in every suite.
+- **Every stage:** the parity gate (see "Stages") on the unit, device and zoo solves,
+  old and new in one process.
+- **From Stage 3:** `check_decisions` runs on every plan in every suite; from Stage 4 a
+  report fails the run.
 - **Unit suites, run serially:**
   - `test_scratchpad_solver`, `test_solver_relayout_decision`,
     `test_cooptimization_types`, `test_cost_expr_dump`;
@@ -1522,10 +1515,10 @@ descriptions and the families without changing them.
   - `test_scratchpad_patterns`, `test_perm_layout_solver`, `test_scratchpad_use`,
     `test_solver_auto_coarse_tiling`;
   - the new graph-layer tests.
-- **Device suites after Stages 5, 6, 8, 9, 10 and 11:** `test_scratchpad_use`,
+- **Device suites after every stage from 4 on:** `test_scratchpad_use`,
   `test_work_division`, `test_solver_relayout_e2e`, `test_solver_auto_coarse_tiling`
-  and `test_lx_planning_suite`. After Stages 9 and 11, also the `test_inductor_ops_lx_*`
-  shards.
-- **Planning time, after Stages 5, 8, 9 and 11:** replay the zoo captures on base and
-  change, in one process and interleaved, and flag growth beyond noise.
+  and `test_lx_planning_suite`, because every stage from 4 on changes production. After
+  Stages 4, 8, 10 and 11, also the `test_inductor_ops_lx_*` shards.
+- **Planning time, after Stages 2, 5, 8, 9, 10 and 11:** replay the zoo captures on base
+  and change, in one process and interleaved, and flag growth beyond noise.
 - **Housekeeping:** `pre-commit run --files <changed>` (ruff, mypy).
