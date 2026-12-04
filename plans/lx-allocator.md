@@ -91,8 +91,8 @@ The design has three parts.
 
 Plain data is a dataclass. Node types subclass `OpNode`, because their ports differ and a
 restriction may need data fields only its op carries, such as a matmul's `k` and `n`. A
-kind that differs from another only in constants, such as a step kind, is
-an enum value with a row in a table. Behaviour lives in functions and in the families.
+kind that carries only constants, such as a port fact, is a flag or an enum value.
+Steps are classes, like nodes, because each kind has its own fields and metadata. Behaviour lives in functions and in the families.
 
 ### Pipeline
 
@@ -586,7 +586,7 @@ classDiagram
         +stick_bytes: int
         +facts: PortFact
         +rules: Rule
-        +steps: frozenset~StepKind~
+        +steps: frozenset~type[Step]~
         +optimizations: Optimization
         +cost_model: Callable~SOG, sympy.Expr~
     }
@@ -718,13 +718,12 @@ one place:
 SPYRE_V1 = Hardware(name="spyre_v1", cores=SPYRE_CORES, lx_bytes=SPYRE_LX_BYTES,
                     alignment=SPYRE_ALIGNMENT, stick_bytes=SPYRE_STICK_BYTES,
                     facts=~PortFact.NONE, rules=~Rule.NONE,
-                    steps=frozenset({StepKind.COPY_OUT, StepKind.RESTICKIFY,
-                                     StepKind.RELAYOUT}),
+                    steps=frozenset({CopyOut, Restickify, Relayout}),
                     optimizations=~Optimization.NONE, cost_model=spyre_v1_cost)
 
 # Illustration only: a card that can transpose. Its matmul class is MatmulNodeV2.
 SPYRE_V2 = replace(SPYRE_V1, name="spyre_v2",
-                   steps=SPYRE_V1.steps | {StepKind.TRANSPOSE})
+                   steps=SPYRE_V1.steps | {Transpose})
 
 HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
 ```
@@ -747,8 +746,8 @@ HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
   score), so the families cannot price a plan differently.
 - **A new card is one `Hardware` value and one `NODE_CLASSES` row**, plus a cost function
   if its numbers differ and a node subclass for each op that differs.
-- **Steps stay a table.** If a card's step footprints or constants differ, a step table
-  in `Hardware` follows the same pattern. It is not built until a card needs it.
+- **Steps follow the node pattern.** A card whose step footprints or constants differ
+  gets them the same way a card's op does (see "Steps").
 
 #### Steps
 
@@ -775,67 +774,108 @@ An edge's read layout and read view are the last step's, or the producer's when 
 edge has no steps. The consumer's in-port facts are derived from that read layout, so a
 step that changes the layout changes them.
 
-A step that changes nothing is not a step: each kind changes exactly the parts its
-`STEP_KINDS` row names and keeps the rest of its input, and `check_decisions` checks
-that. Each step also has its own footprint, residency and offset, so placement treats
-it like a node. `apply_plan` lowers a step to an op whose layout is the step's `layout`, as
+A step that changes nothing is not a step: each step class changes exactly what its
+`CHANGES` names and keeps the rest of its input, and `check_decisions` checks that. Each
+step also has its own footprint, residency and offset, so placement treats it like a
+node. `apply_plan` lowers a step to an op whose layout is the step's `layout`, as
 `insert_restickify` gives the restickify op it inserts its own `FixedTiledLayout`
 today.
 
-A step is one dataclass; what differs between kinds is a row in `STEP_KINDS`.
-`step_output(step, layout, view)` dispatches on the kind and gives the layout and view
-the step writes from the ones it reads.
+**A step kind is a class.** `Step` is an abstract dataclass with the fields every step
+has. Each kind is a subclass that adds its own fields and declares its metadata as
+class attributes, and `output(layout, view)` is a method each kind implements: it gives
+the layout and view the step writes from the ones it reads. There is no step-kind enum
+and no table of kinds.
+
+```python
+@dataclass(eq=False, kw_only=True)
+class Step:                                   # never instantiated
+    ORDER: ClassVar[int]                      # position among an edge's steps
+    CHOSEN: ClassVar[bool]                    # chosen by the solve, or forced
+    LOCATIONS: ClassVar[frozenset[Memory]]    # where it may live: LX, HBM
+    CHANGES: ClassVar[frozenset[str]]         # what it changes: "layout", "view", "memory"
+    resident: bool | None = None
+    offset: int | None = None
+    footprint: int
+    pinned: bool = False
+    layout: FixedTiledLayout | None = None    # None: kept from the input
+    view: PerCoreView | None = None           # None: kept from the input
+
+    def output(self, layout, view) -> tuple[FixedTiledLayout, PerCoreView | None]: ...
+
+@dataclass(eq=False, kw_only=True)
+class Relayout(Step):
+    ORDER = 2
+    CHOSEN = True
+    LOCATIONS = frozenset({Memory.LX, Memory.HBM})
+    CHANGES = frozenset({"view"})
+    reduction_split: int | None = None        # lets a completed-reduction route read
+                                              # only the last core of each K group
+```
 
 ```mermaid
 classDiagram
     direction LR
 
     class Step {
-        <<dataclass>>
-        +kind: StepKind
-        +resident: bool
-        +offset: int
+        <<abstract dataclass>>
+        +ORDER: int$
+        +CHOSEN: bool$
+        +LOCATIONS: frozenset~Memory~$
+        +CHANGES: frozenset~str~$
+        +resident: bool | None
+        +offset: int | None
         +footprint: int
         +pinned: bool
         +layout: FixedTiledLayout | None
         +view: PerCoreView | None
+        +output(layout, view) tuple
+    }
+    class CopyOut
+    class Restickify
+    class Relayout {
         +reduction_split: int | None
     }
-    class StepKind {
-        <<enum>>
-        COPY_OUT
-        RESTICKIFY
-        RELAYOUT
-        TRANSPOSE
+    class Transpose {
+        <<future work>>
+        +permutation: tuple~int~
     }
     class DataEdge
-
     class FixedTiledLayout
     class PerCoreView
 
+    Step <|-- CopyOut
+    Step <|-- Restickify
+    Step <|-- Relayout
+    Step <|-- Transpose
     DataEdge o-- Step : steps
-    Step --> StepKind : kind
     Step o-- FixedTiledLayout : layout it writes
     Step o-- PerCoreView : view it writes
 ```
 
-| `StepKind` | `ORDER` | chosen or forced | where it lives | what it changes | what it keeps |
+| class | `ORDER` | `CHOSEN` | `LOCATIONS` | `CHANGES` | own fields |
 |---|---|---|---|---|---|
-| `COPY_OUT` | 0 | forced at a cut | HBM | where the data lives | layout and view |
-| `RESTICKIFY` | 1 | forced where the read stick differs | LX or HBM | `layout`: the stick, and the view it implies | host size and stride |
-| `RELAYOUT` | 2 | chosen | LX or HBM | `view`, keyed also by `reduction_split` | `layout` |
-| `TRANSPOSE` | out of scope | chosen | LX | `layout`: the device dim order | host size and stride, view |
+| `CopyOut` | 0 | no: forced at a cut | HBM | where the data lives | none |
+| `Restickify` | 1 | no: forced where the read stick differs | LX or HBM | `layout`: the stick, and the view it implies | none |
+| `Relayout` | 2 | yes | LX or HBM | `view` | `reduction_split` |
+| `Transpose` | left for its own design | yes | LX | `layout`: the device dim order | `permutation` |
 
-A field the kind keeps is `None` on the step and read from its input. A step with
+A field the step keeps is `None` on the step and read from its input. A step with
 `pinned` set was in the graph before the solve; the solve keeps it. Through Stage 10
 every restickify is pinned, so its `layout` is the one `insert_restickify` gave the op.
 From Stage 11 a restickify's `layout` follows from the consumer's stick, which the solve
 chooses.
 
-`TRANSPOSE` is listed only to show where it would go: a step that permutes the device
+- **The step classes are not exhaustive either.** A new kind of data movement is a new
+  subclass with its own metadata; nothing matches over the step classes exhaustively.
+- **A card offers step classes, not enum values.** `hardware.steps` is a frozenset of
+  step classes, and a family's `STEPS` names the classes it can encode. A card whose
+  step differs in footprint or constants follows the node pattern: a subclass now, the
+  bridge once there is more than one card.
+
+`Transpose` is listed only to show where it would go: a step that permutes the device
 dims of a resident tile, priced like a relayout. It is not built in this plan (see
-"Future work"), and its `ORDER` among the other steps is left for its own design. A
-card offers only the step kinds in `hardware.steps`.
+"Future work").
 
 #### Families
 
@@ -858,7 +898,7 @@ classDiagram
         <<protocol>>
         +ENCODES: Restriction$
         +RULES: Rule$
-        +STEPS: frozenset~StepKind~$
+        +STEPS: frozenset~type[Step]~$
         +OPTIMIZATIONS: Optimization$
         +hardware: Hardware
         +encode(graph) Encoding
@@ -1017,7 +1057,7 @@ An `InputNode` is not a `ComputeNode` and has no restrictions.
   axis outside `hardware.optimizations` (narrowed further by config, as coarse
   tiling is today), and `check_decisions` rejects a plan that uses it anyway.
 - **Coverage is checked at config time.** `coverage(family, hardware)` reports every
-  restriction (across the node classes the card's op factory makes), rule, step kind
+  restriction (across the node classes the card's op factory makes), rule, step class
   and optimization the card uses that the family's `ENCODES`, `RULES`, `STEPS` or
   `OPTIMIZATIONS` lacks. Tests run over every (family, hardware) pair, and a gap is an
   explicit skip.
@@ -1056,7 +1096,7 @@ Data edges carry no restrictions.
 | Hardware | One frozen `Hardware` per accelerator card: sizes, formats, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
 | Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It makes each node with `OpFactory(hardware).make(op)`, which goes straight from the IR op to a node class: it tries the card's classes, most specific first, and makes the first whose `matches(op)` holds through its `from_ir`. There is no op-kind enum. A card-specific class (a V2 matmul, say) subclasses the shared one and takes its place in the card's tuple. The first implementation has one card and only the shared classes. |
 | Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and concrete dataclasses derive from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. The set of types is open: a narrower op or a card-specific variant is a further subclass, and no code matches over the classes exhaustively. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
-| Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
+| Class count | Plain data is a dataclass. Node types and step kinds are subclasses, because each has its own fields and class-level metadata; neither set is exhaustive. Something that carries only constants, such as a port fact or a rule, is a flag. Only the families carry behaviour beyond a step's `output`. |
 | Graph inputs | `InputNode`s with an out port and no in ports. How an input arrives is its `stick`, set by the builder. |
 | Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the concrete node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules name ports, never operand indices. |
 | Port facts | A `PortFact` set on each port, derived once by the builder and masked by the hardware's `facts`. Out-port facts come from the layout's element arrangement. In-port facts come from the edge's read layout, so a step that changes the layout changes them, and from the read itself (overlap, direct-read provenance). Rules keyed on a tensor property live here, not on node types. |
@@ -1113,8 +1153,8 @@ and either justified or fixed.
   the first concrete node types with their ports and `RESTRICTIONS` (`InputNode`,
   `PointwiseNode`, `MatmulNode` with `k` and `n`, `ReductionNode`, `GatherNode`,
   `ScatterNode`; more are added as rules are ported),
-  `InPort`, `OutPort`, `DataEdge`, `Step`, `WorkSplit` and `Axis`, the enum
-  `StepKind` with the `STEP_KINDS` table, and `PortFact`. `TileSpec` moves
+  `InPort`, `OutPort`, `DataEdge`, `WorkSplit` and `Axis`, the abstract `Step` with
+  `CopyOut`, `Restickify` and `Relayout`, and `PortFact`. `TileSpec` moves
   here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
   `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
 - Add `Hardware`, `OpFactory`, `NODE_CLASSES` and the `SPYRE_V1` hardware, whose row is
@@ -1375,7 +1415,7 @@ descriptions and the families without changing them.
   rather than today's fixed-point score function.
 - **Axis rotations (`AxisRotation`).** Dim-order conversions for memory locality, where
   a consumer walks a buffer across its contiguous dim:
-  - a transpose step on the edge (`StepKind.TRANSPOSE`), which helps only that
+  - a transpose step on the edge (`Transpose`), which helps only that
     consumer;
   - a rotated write on the producer, which changes the layout every consumer sees;
   - a rotated read on the consumer (reordered loops), which moves no data but feeds
