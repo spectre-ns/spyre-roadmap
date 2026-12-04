@@ -751,8 +751,8 @@ HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
 
 #### Steps
 
-A data edge carries an ordered list of steps that turn the producer's layout into the
-one the consumer reads. Because the layout belongs to the node that writes it, the
+A data edge carries the steps that turn the producer's layout into the one the consumer
+reads. Their order is a decision, not a property of the step kinds (see "Step order"). Because the layout belongs to the node that writes it, the
 only way a consumer can read a layout other than its producer's is a step on the edge,
 so every step records the layout it writes.
 
@@ -790,7 +790,6 @@ and no table of kinds.
 ```python
 @dataclass(eq=False, kw_only=True)
 class Step:                                   # never instantiated
-    ORDER: ClassVar[int]                      # position among an edge's steps
     CHOSEN: ClassVar[bool]                    # chosen by the solve, or forced
     LOCATIONS: ClassVar[frozenset[Memory]]    # where it may live: LX, HBM
     CHANGES: ClassVar[frozenset[str]]         # what it changes: "layout", "view", "memory"
@@ -798,14 +797,15 @@ class Step:                                   # never instantiated
     offset: int | None = None
     footprint: int
     pinned: bool = False
+    position: int | None = None               # place on its edge; None: the solve decides
     layout: FixedTiledLayout | None = None    # None: kept from the input
     view: PerCoreView | None = None           # None: kept from the input
 
+    def accepts(self, layout, view, memory) -> bool: ...   # may it read this input?
     def output(self, layout, view) -> tuple[FixedTiledLayout, PerCoreView | None]: ...
 
 @dataclass(eq=False, kw_only=True)
 class Relayout(Step):
-    ORDER = 2
     CHOSEN = True
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"view"})
@@ -819,7 +819,6 @@ classDiagram
 
     class Step {
         <<abstract dataclass>>
-        +ORDER: int$
         +CHOSEN: bool$
         +LOCATIONS: frozenset~Memory~$
         +CHANGES: frozenset~str~$
@@ -827,8 +826,10 @@ classDiagram
         +offset: int | None
         +footprint: int
         +pinned: bool
+        +position: int | None
         +layout: FixedTiledLayout | None
         +view: PerCoreView | None
+        +accepts(layout, view, memory) bool
         +output(layout, view) tuple
     }
     class CopyOut
@@ -853,18 +854,36 @@ classDiagram
     Step o-- PerCoreView : view it writes
 ```
 
-| class | `ORDER` | `CHOSEN` | `LOCATIONS` | `CHANGES` | own fields |
+| class | `CHOSEN` | `LOCATIONS` | `CHANGES` | `accepts` | own fields |
 |---|---|---|---|---|---|
-| `CopyOut` | 0 | no: forced at a cut | HBM | where the data lives | none |
-| `Restickify` | 1 | no: forced where the read stick differs | LX or HBM | `layout`: the stick, and the view it implies | none |
-| `Relayout` | 2 | yes | LX or HBM | `view` | `reduction_split` |
-| `Transpose` | left for its own design | yes | LX | `layout`: the device dim order | `permutation` |
+| `CopyOut` | no: forced at a cut | HBM | where the data lives | any input | none |
+| `Restickify` | no: forced where the read stick differs | LX or HBM | `layout`: the stick, and the view it implies | not a core-sliced resident input (the cross-frame hazard) | none |
+| `Relayout` | yes | LX or HBM | `view` | a resident input only | `reduction_split` |
+| `Transpose` | yes | LX | `layout`: the device dim order | a resident input only | `permutation` |
 
 A field the step keeps is `None` on the step and read from its input. A step with
 `pinned` set was in the graph before the solve; the solve keeps it. Through Stage 10
 every restickify is pinned, so its `layout` is the one `insert_restickify` gave the op.
 From Stage 11 a restickify's `layout` follows from the consumer's stick, which the solve
 chooses.
+
+**Step order is solved.** No step kind has a fixed place on an edge. Which order is best
+depends on the graph: a relayout before a restickify reshuffles fewer bytes when the
+stick change widens the tensor, and after it when the stick change narrows it; a
+copy-out before a relayout moves data to HBM that a relayout could have kept in LX.
+
+- `position` is a decision field like the others: `None` for the solve to decide, set
+  by the builder for a pinned step.
+- Legality comes from the steps themselves, not from a fixed order: walking an edge's
+  steps by `position`, each step's `accepts` must hold for the layout, view and memory
+  the previous one wrote. `check_decisions` walks every edge this way.
+- An edge carries at most a few steps, so a family encodes the order as a table of the
+  legal permutations per edge, priced by the cost expression like any other choice.
+- The cross-frame hazard (a restickify may not read a core-sliced resident source) is
+  `Restickify.accepts`, so it is an order constraint rather than a separate rule.
+- **Parity.** Through Phase 2 the builder sets every `position` to today's order
+  (copy-out, restickify, relayout), so plans stay comparable. Stage 11 leaves `position`
+  as `None` along with the stick.
 
 - **The step classes are not exhaustive either.** A new kind of data movement is a new
   subclass with its own metadata; nothing matches over the step classes exhaustively.
@@ -971,7 +990,7 @@ sequenceDiagram
     P->>F: read_back(solution, graph)
     F->>G: decode splits, layouts, residency, offsets, steps, cuts, in-place overwrite
     P->>P: check_decisions(graph, hardware): every rule, no solver
-    P->>IR: apply_plan(graph, lowering): in place, insert steps in order, divisions, offsets
+    P->>IR: apply_plan(graph, lowering): in place, insert steps by position, divisions, offsets
 ```
 
 ### Restrictions
@@ -1269,9 +1288,11 @@ and either justified or fixed.
 
 **Stage 6. `OrToolsFamily.encode`, edge and op-op level.**
 - **Restickify** is forced where the read stick differs, or pinned.
-- **Cross-frame hazard (an always-on rule).** A restickify may not read a core-sliced
-  resident source unless a relayout comes first. Today's `_restickify_barrier` enforces
-  this.
+- **Cross-frame hazard.** A restickify may not read a core-sliced resident source
+  unless a relayout comes first. This is `Restickify.accepts`, posted over each edge's
+  order table; today's `_restickify_barrier` enforces it.
+- **Step order** is a table of the legal permutations per edge, filtered by each step's
+  `accepts`. Through Phase 2 the builder pins today's order.
 - **Relayout** options are a table over source layout, producer reduction split and
   destination layout, including completed-reduction routes
   (`derive_completed_reduction_routes`). Relayouts are allowed inside a tile when both
@@ -1341,7 +1362,7 @@ and either justified or fixed.
 
 **Stage 10. Apply.**
 - `apply_plan(graph, lowering)` first asserts that the `GraphLowering`'s leaf op names,
-  in order, equal the graph's node names. It then inserts each edge's steps in canonical order
+  in order, equal the graph's node names. It then inserts each edge's steps by `position`
   (pinned steps already exist), commits divisions, LX views and offsets through
   `GraphEditor`, in place. This replaces `_push_allocation`,
   `commit_divisions` and `commit_lx_views`.
@@ -1360,6 +1381,8 @@ and either justified or fixed.
   - `propagate_layouts` accepts a stick decided by the solve;
   - codegen accepts layouts decided after LX planning;
   - the Stage 6 cross-frame hazard holds;
+  - the builder leaves each step's `position` as `None`, so the solve also orders the
+    steps it places;
   - a restickify's compute time is accounted for;
   - port facts that come from a layout become conditional on the layout the solve
     picks, posted under its literal like the stick rules.
