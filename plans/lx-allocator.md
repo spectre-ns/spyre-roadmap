@@ -169,31 +169,6 @@ proven infeasible or the time ran out first, the LX plan fails, not the compile:
 Today's greedy re-plan in `scratchpad_planning` stays while the old path is the default
 and goes in Stage 13. SA stays as a family a user can select; it is not a fallback.
 
-#### How far this is from replacing the other pre-scheduling passes
-
-`CustomPreSchedulingPasses` runs 29 passes at `2f4e8b5a`. `plan_allocation` is not meant
-to replace them all:
-
-- **About twenty are legalization**, with no choice to make: `splice_while_loops`,
-  `split_multi_ops`, `apply_loop_carries`, `insert_ea_shuffle`,
-  `enforce_indirect_access_layout`, the padding inserts, `dedup_and_promote_constants`
-  and the validators. They stay passes.
-- **About nine make a choice among legal options**: stick choice inside
-  `propagate_spyre_tensor_layouts`, `optimize_restickify_locations`,
-  `reorder_nonstick_dims`, where `finalize_layouts` and `insert_restickify` put a
-  restickify, span-overflow tiling, `_distribute_work`, scratchpad planning and
-  `elide_proven_read_copies`.
-- **By Stage 13 the solve has absorbed four**: `_distribute_work` (already deferred to it
-  today), scratchpad planning, the elision, and the choice half of
-  `optimize_restickify_locations`. "Future work" names the next three: dim order (stick
-  layout optimization), span-overflow tiling (as a coarse-tiling decision) and padding.
-
-**The gap this exposes.** Sticks are chosen at pass 10, and twelve passes that depend on
-the layout run before planning at pass 28: restickify insertion, EA shuffle, the
-indirect-access layout and the padding inserts. A solve that picks sticks (Stage 11)
-must either run those passes again after `apply_plan` or model what they do. Stage 11
-lists this as a design it needs before it starts.
-
 ### Alternative considered: planning directly on the `GraphLowering`
 
 The alternative has no SOG. The encoder reads `graph.operations` and writes its decisions
@@ -1339,8 +1314,7 @@ and either justified or fixed.
   - **a design, made before the stage starts, for the passes between stick choice and
     planning**: restickify insertion, EA shuffle, the indirect-access layout and the
     padding inserts depend on the stick, and run before the solve today. Either they
-    run again after `apply_plan`, or the solve models what they do (see "How far this
-    is from replacing the other pre-scheduling passes");
+    run again after `apply_plan`, or the solve models what they do;
   - `propagate_layouts` accepts a stick decided by the solve;
   - codegen accepts layouts decided after LX planning;
   - the Stage 6 cross-frame hazard holds;
