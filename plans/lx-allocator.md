@@ -900,14 +900,25 @@ dims of a resident tile, priced like a relayout. It is not built in this plan (s
 
 A family is one object that encodes, solves and reads back. The pipeline's encoder and
 solver are its `encode` and `solve` methods, and its `read_back` gives the solved SOG;
-there is no separate encoder, backend or model hierarchy. `family_for(solver, hardware)`
+there is no separate encoder or backend, and the models share only the `Encoding`
+protocol. `family_for(solver, hardware)`
 makes one for a card, so two cards and two solvers give four families from two classes.
-Each family encodes into its own native
-model, wrapped in an `Encoding` record that holds what every family records. OR-Tools
-builds a CP-SAT `CpModel`. SA builds an `AnnealModel`, a port of today's
-`SaCoOptimizingSolver` state, because an annealer moves through divisions and a placement
-order rather than through CP variables. `CpmpyFamily` is future work, not part of this
-plan.
+Each family encodes into its own model, and every model is an `Encoding`.
+
+- **`Encoding` is a protocol.** It names only what every model records and what
+  `optimize` and `check_decisions` read: the provenance (which rule or pinned field
+  each constraint came from), the table entries each rule pruned, the symbols the cost
+  expression is encoded over, the boxes to place and the LX capacity. It has no
+  implementation, and nothing outside a family looks past it.
+- **`OrToolsModel` implements it for OR-Tools.** It holds the CP-SAT `CpModel` (the SAT
+  model) with the variables and literals the encoder made, keyed by symbol name.
+- **`AnnealModel` implements it for SA.** It is a port of today's `SaCoOptimizingSolver`
+  state, because an annealer moves through divisions and a placement order rather than
+  through solver variables.
+- **A family's `solve` takes its own model type.** `OrToolsFamily.solve` takes an
+  `OrToolsModel`; there is no union of model types to narrow.
+
+`CpmpyFamily`, with a `CpmpyModel`, is future work, not part of this plan.
 
 ```mermaid
 classDiagram
@@ -937,13 +948,17 @@ classDiagram
         <<future work>>
     }
     class Encoding {
-        <<dataclass>>
-        +model: CpModel | AnnealModel
+        <<protocol>>
         +provenance: list
         +pruned: list
         +symbols: dict
         +boxes: list~PlacementBox~
         +capacity: int
+    }
+    class OrToolsModel {
+        <<dataclass>>
+        +model: CpModel
+        +variables: dict~str, IntVar~
     }
     class AnnealModel {
         <<dataclass>>
@@ -957,7 +972,10 @@ classDiagram
     Family <|.. SAFamily
     Family <|.. CpmpyFamily
     Family ..> Encoding : encode returns
-    Encoding *-- AnnealModel : SA only
+    Encoding <|.. OrToolsModel
+    Encoding <|.. AnnealModel
+    OrToolsFamily ..> OrToolsModel : encode, solve
+    SAFamily ..> AnnealModel : encode, solve
     Family ..> SpyreOptimizationGraph : read_back decodes a plan
 ```
 
@@ -1134,7 +1152,7 @@ Data edges carry no restrictions.
 | Optimizations | `hardware.optimizations` names the decision axes the solve may use. An axis that is off gets no variables, and `check_decisions` rejects a plan that uses it. |
 | Objective | One sympy expression, `hardware.cost_model(graph)`, with every term in it: spill and copy-out traffic, relayout charges, and the core count as a tie-break weighted below any traffic term. There is no cost-model class. The family's `encode` encodes the expression into its own variables by symbol name, and an unknown name fails. |
 | Placement | A family detail. CP-SAT places natively (offsets under a 2-D no-overlap) or by packing (a cumulative under a roof, then a first-fit packer; on overflow the roof comes down and the model is solved again). Annealing and MIP solvers pack. |
-| Families | One object per family encodes, solves and reads back; there is no separate encoder, backend or model hierarchy. `family_for(solver, hardware)` makes it for a card. The solver is chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own native model inside an `Encoding` record; CPMpy is future work. |
+| Families | One object per family encodes, solves and reads back; there is no separate encoder or backend; models share only the `Encoding` protocol. `family_for(solver, hardware)` makes it for a card. The solver is chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own model, `OrToolsModel` or `AnnealModel`, which implements the `Encoding` protocol; CPMpy is future work. |
 | Pins | A decision is an optional field on its node or edge: `None` for the solve to decide, set by the builder at construction when it is pinned (`resident: bool \| None = None`, `resident=True`). There is no pin record, pin kind or wrapper type. The encoder makes a set field a constant, and `read_back` fills only `None` fields. The encoder's provenance records which fields arrived set. Values the encoder fixes to cut its search stay in the family's model. A value the builder pins must never be infeasible. |
 | LX deferred write | A value kept in LX and written to HBM once, later: an output clone, a carry drained after its loop, a collective's staged operand. Not a solve axis in the first implementation. The ones the allocator plans today (`validated_drain_plans`) reach the graph as a `deferred_write` the builder sets, and `_stage_collective_outputs` stays a completion step after the solve. |
 | Failure | There is no fallback solver. When the solve gives no plan, proven infeasible or out of time, the LX plan fails and the compile goes on: a warning names the reason and the ops with user hints, every buffer stays in HBM, and the ops left for the solve are divided as the work-division passes would have. A failed check raises `RuleViolation`, because it means a bug. |
@@ -1306,7 +1324,7 @@ and either justified or fixed.
 - **LX prefetch reads** are constraints between the prefetched input's view and the consumer's.
 
 **Stage 7. Families and placement.**
-- Add the `Family` protocol, `Encoding`, `OrToolsFamily` and `family_for(solver,
+- Add the `Family` and `Encoding` protocols, `OrToolsModel`, `OrToolsFamily` and `family_for(solver,
   hardware)`, which looks the class up in `FAMILIES` by a `config.layout_solver` value
   and makes it for the hardware.
 - `OrToolsFamily.solve` places in one of two modes, set by its `placement` field from a
@@ -1317,7 +1335,7 @@ and either justified or fixed.
 - `SolveSettings` carries the time limit, workers and opt-in determinism.
 
 **Stage 8. `SAFamily`, today's SA co-optimizer as a family.**
-- `SAFamily.encode` builds an `AnnealModel`, not a CP model. It ports what
+- `SAFamily.encode` builds an `AnnealModel`, its own `Encoding`, not a CP model. It ports what
   `SaCoOptimizingSolver` builds today:
   - per node, a division source over the same work-division table as Stage 5
     (`_MenuDivisions`), or drawn tilings when coarse tiling is on
