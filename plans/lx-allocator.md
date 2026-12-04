@@ -736,8 +736,10 @@ HARDWARE = {h.name: h for h in (SPYRE_V1, SPYRE_V2)}
 - **One `Hardware` per compile, passed explicitly.** `plan_allocation` hands the same
   value to the builder, the family and `check_decisions`. Nothing else looks one up, so
   the solve and the check cannot see different cards.
-- **The cost model is one sympy expression.** `hardware.cost_model(graph)` returns a
-  single `sympy.Expr` over named decision symbols, and that expression is the whole
+- **The cost model is one sympy expression.** The field is typed
+  `cost_model: Callable[[SpyreOptimizationGraph], sympy.Expr]`: a plain callable, here
+  the function `spyre_v1_cost`. `hardware.cost_model(graph)` returns a single
+  `sympy.Expr` over named decision symbols, and that expression is the whole
   interface: there is no cost-model class and no per-term methods for a family to call.
   Spill traffic, copy-out traffic, relayout charges and the core-count tie-break are
   terms inside it, built by helpers private to the cost function. Every family encodes
