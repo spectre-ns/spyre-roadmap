@@ -40,7 +40,7 @@ changes it in place.
 | Relayout | `anchor_lx_relayout_ownership` collects the `LXRelayoutPlan`s and the solve chooses among them (`_cd_parent_relayouts`, `RelayoutCopyBuffer`). | in it |
 | Copy-out | The solve, priced by `_cut_traffic_terms`. | in it |
 | LX prefetch | `_eligible_clone_inputs` names the inputs and the solve picks residency and view. `_hoisted_input_clone_entry` moves a clone ahead of its loop. | in it |
-| LX deferred write | A value kept in LX and written to HBM once, later: an output clone, a carry drained after its loop, a collective's staged operand. Not a solve axis in the first implementation. The ones the allocator plans today (`validated_drain_plans`) reach the graph as `fixed_deferred_write` values, and `_stage_collective_outputs` stays a completion step after the solve. |
+| LX deferred write | Output clones; `validated_drain_plans` (a loop carry kept in LX and drained to HBM once, after its loop); `_stage_collective_outputs` (a matmul result staged in spare LX). | before and after, never in it |
 | In-place overwrite | `_determine_in_place`, and `_determine_in_place_division_invariant` in the joint solve. A loop-carry update is made in place by `apply_loop_carries`, before stickification. | in it; carries before |
 | LX placement | The solve. `_push_allocation` and `commit_lx_views` write it. | in it |
 
@@ -69,8 +69,8 @@ The design has three parts.
   encode it, it can be annealed, and it can be tested without a solver, a device or a
   `GraphLowering`.
   - Op nodes are joined by data edges, which carry transform steps. The graph also keeps
-    the op order. A decision made before the solve is a fixed value on the node or
-    edge it belongs to.
+    the op order. A decision is an optional field on the node or edge it belongs to:
+    `None` for the solve to decide, or set by the builder when it is pinned.
   - Each kind of op is a dataclass subclass of `OpNode` that carries its own ports and the
     fields its restrictions read. Its restrictions are a frozen class attribute. A card
     whose op differs gets its own subclass, such as a V2 matmul.
@@ -160,8 +160,8 @@ def plan_allocation(lowering: GraphLowering) -> None:
 proven infeasible or the time ran out first, the LX plan fails, not the compile:
 
 - `optimize` returns `False`, and nothing is decoded or applied.
-- A warning names the reason and every fixed value that came from a user hint, so the
-  user can see which hints to relax.
+- A warning names the reason and every op that carries a user hint
+  (`spyre_hint(work_div=...)`), so the user can see which hints to relax.
 - `plan_nothing` leaves every buffer in HBM, which is always a correct program, just a
   slower one. It also divides the ops `defer_work_division` left for the solve
   (`divide_deferred_ops`), so no op reaches codegen undivided.
@@ -196,7 +196,7 @@ advocate would, and then the reply.
    checks read the op too. Porting them to `OpNode` fields is a rewrite with parity risk
    in every one. "Each rule exists once" needs the duplicates deleted, not a new graph.
 4. **It is a smaller plan.** Stages 1 and 2 disappear, and so does the builder's test
-   surface. Fixed decisions become attributes on ops, as `_spyre_deferred_work_division` is today.
+   surface. Pinned decisions become attributes on ops, as `_spyre_deferred_work_division` is today.
 5. **Stage 11 gets harder with a copy.** Once the solve picks sticks, port facts and
    read layouts depend on the solve's own choices. The SOG then has to re-derive what
    `propagate_layouts` computes, or call back into it.
@@ -247,7 +247,7 @@ belongs to another group's diagram.
 
 Op nodes are joined by data edges, which carry steps. The node list is in op order, which
 replaces execution edges: `cuts` holds the positions in that order where the solve cut a
-nest. Fixed values on the nodes and edges narrow the solve.
+nest. Decision fields the builder has already set narrow the solve.
 
 ```mermaid
 classDiagram
@@ -259,7 +259,6 @@ classDiagram
         +cuts: set~int~
         +add(node) OpNode
         +connect(out, in_port) DataEdge
-        +fixed() Iterator~tuple~
         +step(node) int
         +lifetime(node) tuple
     }
@@ -268,16 +267,9 @@ classDiagram
         +src: OutPort
         +dst: InPort
         +in_place: bool | None
-        +fixed_in_place: Fixed~bool~ | None
         +steps: list~Step~
         +read_layout() FixedTiledLayout
         +read_view() PerCoreView | None
-    }
-    class Fixed~T~ {
-        <<frozen dataclass>>
-        +value: T
-        +source: str
-        +user: bool
     }
     class OpNode
     class InPort
@@ -291,7 +283,6 @@ classDiagram
     DataEdge --> OutPort : src
     DataEdge --> InPort : dst
     DataEdge o-- Step : steps
-    DataEdge ..> Fixed : fixed_in_place
 ```
 
 **Edges belong to ports.** An in port holds the one edge that feeds it and an out port
@@ -305,49 +296,45 @@ object either way.
 family and the check are handed the same `Hardware`. The graph can be built, copied,
 annealed and tested without one.
 
-**A decision made before the solve is a fixed value on its owner.** There is no pin
-record, pin kind or pin list. Every decision field has a fixed counterpart beside it,
-set by the builder when it makes the node or edge:
+**A pin is a decision field the builder has already set.** Every decision is an
+optional field on the node or edge it belongs to, such as `resident: bool | None = None`.
+`None` means the solve decides it. When something decided it before the solve, the
+builder sets it at construction, as in `resident=True`. There is no pin record, pin kind
+or wrapper type.
 
-```python
-@dataclass(frozen=True)
-class Fixed(Generic[T]):
-    value: T
-    source: str          # e.g. "spyre_hint(work_div=...)", "plan_sharded_hbm"
-    user: bool = False   # True only for a value the user asked for
-```
-
-- The encoder makes a constant for a decision whose fixed field is set, and a variable
-  where it is `None`.
-- `read_back` writes the solved field, and for a fixed decision that is the fixed value.
-- `check_decisions` checks that every solved field equals its fixed value.
-- The field's name says what is fixed, so the type checker knows `fixed_work_split`
-  holds a `WorkSplit`. An untyped pin value could not say that.
-- `graph.fixed()` walks every fixed value in the graph with its owner and field name,
-  for the warning on a failed solve and for the future explanations.
+- The encoder makes a constant for a field that is set and a variable for one that is
+  `None`.
+- `read_back` writes only the fields that are `None`, so it can never overwrite a pin.
+- `check_decisions` judges the final values like any others; a pinned value that breaks
+  a rule is reported as the rule it breaks.
+- The encoder records in its provenance which fields arrived set, so a later
+  explanation can tell pinned decisions from solved ones without the graph keeping
+  that record.
 - A value the encoder fixes during its own search, such as a greedy residency choice to
   cut the search, stays inside the family's model and is never written to the graph.
 
-| fixed field | owner | set from |
+| decision field | owner | the builder sets it from |
 |---|---|---|
-| `fixed_stick` | node | graph-input arrival; through Stage 10, every op's stick as `propagate_spyre_tensor_layouts` fixed it |
-| `fixed_dim_order` | node | `reorder_nonstick_dims`, for a gather table or scatter destination |
-| `fixed_work_split` | compute node | `spyre_hint(work_div=...)` (with `user=True`), `plan_sharded_hbm`, span floors, and any op divided before the solve |
-| `fixed_tiling` | compute node | `for_each_tile` loops and span-overflow tiling |
-| `fixed_resident`, `fixed_offset` | node or step | committed-mode replays; no user hint sets them today |
-| `fixed_deferred_write` | compute node | `validated_drain_plans` |
-| `fixed_in_place` | edge | `apply_loop_carries`, for a loop-carry update |
-| `fixed_by` | step | `insert_restickify`: the step was already in the graph, so it is pinned |
+| `stick` | node | graph-input arrival; through Stage 10, every op's stick as `propagate_spyre_tensor_layouts` fixed it |
+| `work_split` | compute node | `spyre_hint(work_div=...)`, `plan_sharded_hbm`, span floors, and any op divided before the solve |
+| `tiling` | compute node | `for_each_tile` loops and span-overflow tiling |
+| `resident`, `offset` | node or step | committed-mode replays; no user hint sets them today |
+| `deferred_write` | compute node | `validated_drain_plans` |
+| `in_place` | edge | `apply_loop_carries`, for a loop-carry update |
+| `pinned` | step | `insert_restickify`: the step was already in the graph |
+
+The non-stick dim order `reorder_nonstick_dims` gives a gather table or scatter
+destination is not a decision in this plan, so it stays in the node's `layout` and has no
+field of its own.
 
 `spyre_hint` accepts `work_div`, `named_dims`, `expected_named_dims` and
-`expected_reduction_dims` today, so `fixed_work_split` is the only field a user sets
-directly. The others record every decision another pass made before the solve, with
-its source.
+`expected_reduction_dims` today, so `work_split` is the only decision a user pins
+directly. The other rows record what another pass decided before the solve.
 
 "LX deferred write" is read here as a value that stays in LX and is written to HBM once,
 later: an output clone, a carry drained after its loop, a collective's staged operand.
 The first implementation decides none of these in the solve. It carries the ones the
-allocator plans today as `fixed_deferred_write` values.
+allocator plans today by setting `deferred_write`.
 
 #### Nodes and ports
 
@@ -362,12 +349,9 @@ class OpNode:                               # never instantiated
     name: str                               # the op's buffer name in the GraphLowering
     layout: FixedTiledLayout | None
     loop_path: tuple[int, ...] = ()
+    stick: int | None = None                # None: the solve decides
     resident: bool | None = None
     offset: int | None = None
-    fixed_stick: Fixed[int] | None = None
-    fixed_dim_order: Fixed[tuple[int, ...]] | None = None
-    fixed_resident: Fixed[bool] | None = None
-    fixed_offset: Fixed[int] | None = None
 
 @dataclass(eq=False, kw_only=True)
 class InputNode(OpNode):
@@ -382,9 +366,6 @@ class ComputeNode(OpNode):                  # never instantiated
     work_split: WorkSplit | None = None
     tiling: TileSpec | None = None
     deferred_write: OpNode | None = None
-    fixed_work_split: Fixed[WorkSplit] | None = None
-    fixed_tiling: Fixed[TileSpec] | None = None
-    fixed_deferred_write: Fixed[OpNode] | None = None
 
 @dataclass(eq=False, kw_only=True)
 class MatmulNode(ComputeNode):
@@ -413,10 +394,9 @@ classDiagram
         +name: str
         +layout: FixedTiledLayout | None
         +loop_path: tuple~int~
+        +stick: int | None
         +resident: bool | None
         +offset: int | None
-        +fixed_stick, fixed_dim_order: Fixed | None
-        +fixed_resident, fixed_offset: Fixed | None
         +in_ports() tuple~InPort~
     }
     class InputNode {
@@ -431,8 +411,6 @@ classDiagram
         +work_split: WorkSplit | None
         +tiling: TileSpec | None
         +deferred_write: OpNode | None
-        +fixed_work_split, fixed_tiling: Fixed | None
-        +fixed_deferred_write: Fixed | None
         +padded_reductions() list
         +whole_stick_factors(axis) tuple
         +broadcast_dims(port) list
@@ -516,8 +494,8 @@ classDiagram
   a `MutationLayoutSHOULDREMOVE` that points at the carry's storage, and every reader
   reads the storage. Its node has `layout = None` and `writes_into` set to the storage's
   node. Its out port still describes the write (the axis map), but it has no edges. The
-  write is the `fixed_in_place` value on the edge into the storage, and placement gives
-  it the storage's offset.
+  builder sets `in_place = True` on its edge into the storage, and placement gives it
+  the storage's offset.
 - A `LoopNode` is not a node. The builder walks the flat view of `graph.operations` that
   the passes get (`OpsView`), and each body op's node records its `loop_path`.
 
@@ -794,7 +772,7 @@ classDiagram
         +resident: bool
         +offset: int
         +footprint: int
-        +fixed_by: str | None
+        +pinned: bool
         +layout: FixedTiledLayout | None
         +view: PerCoreView | None
         +reduction_split: int | None
@@ -824,9 +802,8 @@ classDiagram
 | `RELAYOUT` | 2 | chosen | LX or HBM | `view`, keyed also by `reduction_split` | `layout` |
 | `TRANSPOSE` | out of scope | chosen | LX | `layout`: the device dim order | host size and stride, view |
 
-A field the kind keeps is `None` on the step and read from its input. A step whose
-`fixed_by` is set was in the graph before the solve (a pinned step); the solve keeps it
-and the source says which pass made it. Through Stage 10
+A field the kind keeps is `None` on the step and read from its input. A step with
+`pinned` set was in the graph before the solve; the solve keeps it. Through Stage 10
 every restickify is pinned, so its `layout` is the one `insert_restickify` gave the op.
 From Stage 11 a restickify's `layout` follows from the consumer's stick, which the solve
 chooses.
@@ -911,7 +888,7 @@ sequenceDiagram
     participant C as CostModel
     participant IR as GraphLowering
 
-    P->>G: Builder(hardware).build(lowering): nodes through OpFactory(hardware), edges, fixed values
+    P->>G: Builder(hardware).build(lowering): nodes through OpFactory(hardware), edges, pinned fields
     P->>F: encode(graph), family from config and hardware
     F->>F: op level: table, residency rules, sticks, each node's flags
     F->>F: edge and op-op level: restickify, relayout, copy-out, cuts, in-place overwrite
@@ -924,7 +901,7 @@ sequenceDiagram
     F->>F: solve and place (natively or by packing)
     F-->>P: solution: status, objective, offsets
     alt no plan: proven infeasible, or out of time
-        P->>P: warn naming the user-fixed values
+        P->>P: warn naming the ops with user hints
         P->>IR: plan_nothing: all buffers in HBM, deferred ops divided
     end
     P->>F: read_back(solution, graph)
@@ -1035,7 +1012,7 @@ them, with sizes read from the `Hardware` they are given:
 - a restickify appears only where the read stick differs;
 - each step changes only what its kind changes, and the consumer reads the edge's read
   layout and read view;
-- fixed values hold, and pinned steps stay;
+- pinned fields keep their values, and pinned steps stay;
 - in-place conditions hold;
 - the rules each port fact names hold;
 - tiles line up inside a nest;
@@ -1056,7 +1033,7 @@ Data edges carry no restrictions.
 | Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It makes each node with `OpFactory(hardware).make(op)`, which goes straight from the IR op to a node class: it tries the card's classes, most specific first, and makes the first whose `matches(op)` holds through its `from_ir`. There is no op-kind enum. A card-specific class (a V2 matmul, say) subclasses the shared one and takes its place in the card's tuple. The first implementation has one card and only the shared classes. |
 | Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
 | Class count | Plain data is a dataclass. Node types are subclasses because their fields differ. A kind that differs only in constants, such as a step kind, is an enum value with a table row. Only the families carry behaviour. |
-| Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives (its stick) is its `fixed_stick`. |
+| Graph inputs | Leaf `InputNode`s with an out port and no in ports. How an input arrives is its `stick`, set by the builder. |
 | Ports | Every operand a node reads is an `InPort` and its output an `OutPort`, both dataclasses, held as typed fields of the leaf node type (`matmul.x`, `gather.table`). `OpNode` declares no ports, because an input has no in ports and a loop-carry update writes into another node's storage. A port owns its edges: a data edge runs from an out port to an in port, and `graph.data_edges` is a reference list of the same edges in topological order. Rules name ports, never operand indices. |
 | Port facts | A `PortFact` set on each port, derived once by the builder and masked by the hardware's `facts`. Out-port facts come from the layout's element arrangement. In-port facts come from the edge's read layout, so a step that changes the layout changes them, and from the read itself (overlap, direct-read provenance). Rules keyed on a tensor property live here, not on node types. |
 | Layout | One `FixedTiledLayout` per node, on the node, as a `ComputedBuffer` holds it today, carrying its `SpyreTensorLayout`. A loop-carry update has none and names the storage it writes into. An in port holds no layout of its own: what a consumer needs is a restriction over its ports, and a mismatch is a step on the edge. Each step records the `FixedTiledLayout` and `PerCoreView` it writes, so an edge's read layout is its last step's. |
@@ -1075,12 +1052,12 @@ Data edges carry no restrictions.
 | Objective | A sympy expression from the hardware's cost model. The family's `encode` consumes it and encodes it into its own variables by symbol name, and an unknown name fails. More cores only break ties. |
 | Placement | A family detail. CP-SAT places natively (offsets under a 2-D no-overlap) or by packing (a cumulative under a roof, then a first-fit packer; on overflow the roof comes down and the model is solved again). Annealing and MIP solvers pack. |
 | Families | One object per family encodes, solves and reads back; there is no separate encoder, backend or model hierarchy. `family_for(solver, hardware)` makes it for a card. The solver is chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own native model inside an `Encoding` record; CPMpy is future work. |
-| Fixed values | A decision made before the solve is a `Fixed[T]` (value, source, whether a user asked for it) in a `fixed_*` field beside the decision it fixes, set by the builder at construction. There is no pin record or pin kind: the field name says what is fixed. The encoder makes it a constant, `read_back` writes it as the solved value, and `check_decisions` checks the two agree. Values the encoder fixes to cut its search stay in the family's model. A fixed value the builder derives must never be infeasible. |
-| LX deferred write | A value kept in LX and written to HBM once, later: an output clone, a carry drained after its loop, a collective's staged operand. Not a solve axis in the first implementation. The ones the allocator plans today (`validated_drain_plans`) reach the graph as `fixed_deferred_write` values, and `_stage_collective_outputs` stays a completion step after the solve. |
-| Failure | There is no fallback solver. When the solve gives no plan, proven infeasible or out of time, the LX plan fails and the compile goes on: a warning names the reason and the user-fixed values, every buffer stays in HBM, and the ops left for the solve are divided as the work-division passes would have. A failed check raises `RuleViolation`, because it means a bug. |
+| Pins | A decision is an optional field on its node or edge: `None` for the solve to decide, set by the builder at construction when it is pinned (`resident: bool \| None = None`, `resident=True`). There is no pin record, pin kind or wrapper type. The encoder makes a set field a constant, and `read_back` fills only `None` fields. The encoder's provenance records which fields arrived set. Values the encoder fixes to cut its search stay in the family's model. A value the builder pins must never be infeasible. |
+| LX deferred write | A value kept in LX and written to HBM once, later: an output clone, a carry drained after its loop, a collective's staged operand. Not a solve axis in the first implementation. The ones the allocator plans today (`validated_drain_plans`) reach the graph as a `deferred_write` the builder sets, and `_stage_collective_outputs` stays a completion step after the solve. |
+| Failure | There is no fallback solver. When the solve gives no plan, proven infeasible or out of time, the LX plan fails and the compile goes on: a warning names the reason and the ops with user hints, every buffer stays in HBM, and the ops left for the solve are divided as the work-division passes would have. A failed check raises `RuleViolation`, because it means a bug. |
 | Decisions | They live in the solution. `read_back` decodes them onto the graph only from a plan, and `apply_plan` lowers from the graph. |
 | Determinism | Opt-in. `SolveSettings(deterministic=True)` budgets by deterministic time with a fixed seed and interleaved search. Otherwise speed wins. |
-| Loops | A `for_each_tile` loop reaches planning as a `LoopNode`. The builder reads the flat view of its body, and each body node records its `loop_path`. The loop's tiling is each member's `fixed_tiling`, each carry update has `fixed_in_place` on its edge into the storage, and a planned drain is a `fixed_deferred_write`. The solve never re-tiles a fixed loop. |
+| Loops | A `for_each_tile` loop reaches planning as a `LoopNode`. The builder reads the flat view of its body, and each body node records its `loop_path`. The builder sets each member's `tiling`, `in_place = True` on each carry update's edge into the storage, and `deferred_write` for a planned drain. The solve never re-tiles a loop. |
 | After applying | `LxContextSwitchingPass` stays a separate pass. |
 | Out of the first implementation | Lazy work division, multi-level tiles, a second card's `Hardware`, and everything under "Future work": the CPMpy family, explanations, SA over CPMpy, axis rotations (with the `TRANSPOSE` step), stick layout optimization and different cards in one program. |
 
@@ -1111,7 +1088,7 @@ and either justified or fixed.
 - Add the dataclasses `SpyreOptimizationGraph`, the abstract `OpNode` and `ComputeNode`,
   the leaf node types with their ports and `RESTRICTIONS` (`InputNode`, `PointwiseNode`,
   `MatmulNode` with `k` and `n`, `ReductionNode`, `GatherNode`, `ScatterNode`),
-  `InPort`, `OutPort`, `DataEdge`, `Fixed`, `Step`, `WorkSplit` and `Axis`, the enum
+  `InPort`, `OutPort`, `DataEdge`, `Step`, `WorkSplit` and `Axis`, the enum
   `StepKind` with the `STEP_KINDS` table, and `PortFact`. `TileSpec` moves
   here from `scratchpad/plan_solver.py`. Layouts are torch-spyre's own
   `FixedTiledLayout` and `SpyreTensorLayout`, not a new type.
@@ -1129,8 +1106,8 @@ and either justified or fixed.
   is reported, each card's tuple is the shared one with subclasses swapped in, a test
   card that swaps one class changes only the nodes of that class, typed ports and `in_ports()`, a carry update
   with no layout, `graph.data_edges` in topological order, lifetimes, an edge's read
-  layout after its steps, a fixed value read back as the solved one, a
-  mismatch reported, and `graph.fixed()` listing user-fixed values.
+  layout after its steps, and a pinned field left as it was by
+  `read_back`.
 
 **Stage 2. Builder.**
 - `Builder(hardware).build(lowering)` makes one node per leaf op of the
@@ -1147,19 +1124,16 @@ and either justified or fixed.
   from the layout's element arrangement, `OVERLAPPING_READ` from the read's coordinates
   (`overlapping_coordinate_extents`), and `DIRECT_READ_SOURCE` from a staged copy's
   saved direct-read record.
-- It sets the fixed fields (see the table under "Graph"), each with its source:
-  - `fixed_stick`: graph-input arrival, and every op's stick as `propagate_layouts`
-    fixed it;
-  - `fixed_dim_order`: the dim order `reorder_nonstick_dims` gives a gather table or
-    scatter destination;
-  - `fixed_by` on a step: restickifies the pre-pass inserted;
-  - `fixed_work_split`: hints (`user=True`), `plan_sharded_hbm` splits, span floors,
-    and every op that reaches planning divided. An op `defer_work_division` left
-    undivided gets none;
-  - `fixed_tiling`: `for_each_tile` loops and span-overflow tiling;
-  - `fixed_in_place`: loop-carry updates;
-  - `fixed_deferred_write`: `validated_drain_plans`.
-- The fixed sticks keep Phases 1–2 at parity: `apply_plan` then never changes a layout,
+- It sets the pinned decision fields (see the table under "Graph") and leaves the rest
+  `None`:
+  - `stick`: graph-input arrival, and every op's stick as `propagate_layouts` fixed it;
+  - `pinned` on a step: restickifies the pre-pass inserted;
+  - `work_split`: hints, `plan_sharded_hbm` splits, span floors, and every op that
+    reaches planning divided. An op `defer_work_division` left undivided stays `None`;
+  - `tiling`: `for_each_tile` loops and span-overflow tiling;
+  - `in_place`: loop-carry updates;
+  - `deferred_write`: `validated_drain_plans`.
+- The pinned sticks keep Phases 1–2 at parity: `apply_plan` then never changes a layout,
   and Stage 11 lifts them.
 - Build from the allocator's full record list, never from a solver's filtered view.
 
@@ -1285,7 +1259,7 @@ and either justified or fixed.
   `GraphLowering` in place. Until Stage 10, `apply_plan` calls today's
   `_push_allocation` path.
 - **A solve with no plan**, proven infeasible or out of time, warns with the reason and
-  the user-fixed values and calls `plan_nothing`: every buffer in HBM, deferred ops
+  the ops with user hints and calls `plan_nothing`: every buffer in HBM, deferred ops
   divided, nothing decoded or applied. There is no fallback family.
 - **A failed check** raises `RuleViolation`.
 - **Phase 2 exit**, with each new family selected in turn:
@@ -1306,8 +1280,8 @@ and either justified or fixed.
 - `LxContextSwitchingPass` runs after `apply_plan`, unchanged.
 
 **Stage 11. Sticks in the solve.**
-- Clear the Stage 2 fixed sticks, except graph inputs and pre-pass restickifies. The
-  solver then chooses each op's stick and places the restickifies it needs. In
+- The builder leaves `stick` as `None`, except for graph inputs, and keeps the pre-pass
+  restickifies as pinned steps. The solver then chooses each op's stick and places the restickifies it needs. In
   OR-Tools a stick is a variable; in SA it joins each node's domain, so a division flip
   can change it and the edge relations force the restickifies.
 - This requires these things:
@@ -1321,7 +1295,7 @@ and either justified or fixed.
   - a restickify's compute time is accounted for;
   - port facts that come from a layout become conditional on the layout the solve
     picks, posted under its literal like the stick rules.
-- The restickify pre-pass stays as the source of pinned steps (`fixed_by`).
+- The restickify pre-pass stays as the source of pinned steps.
 - `elide_proven_read_copies` goes, because a restickify is never present where the
   sticks agree.
 
@@ -1355,13 +1329,13 @@ descriptions and the families without changing them.
   can solve it. `coverage` names any flag the family cannot encode yet. If it matches
   the OR-Tools family on the corpus, it may replace it.
 - **Explanations with `cpmpy.tools.explain`.** For a model proven infeasible, the
-  encoder's provenance already tags each constraint with its rule and each fixed value
-  with its source. Passed to `mus` or `optimal_mus` with fixed values as the soft
+  encoder's provenance already tags each constraint with its rule and records which
+  fields arrived pinned. Passed to `mus` or `optimal_mus` with the pins as the soft
   constraints and rules
   as the hard ones, they name the smallest set of user hints that conflict, instead of
-  the warning listing every hint. `quickxplain` takes the fixed values in preference
+  the warning listing every hint. `quickxplain` takes the pins in preference
   order and returns the preferred conflict, the one built from the earliest it can use.
-  With user-fixed values listed first and internal ones after, its explanation names user hints
+  With pins from user hints listed first and internal ones after, its explanation names user hints
   wherever a conflict made of them exists. `mcs` gives the fewest hints to drop, and
   `marco` enumerates the alternatives.
   Reference: [CP2023, "Explainable Constraint Solving: A Hands-On
