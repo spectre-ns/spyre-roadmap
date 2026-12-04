@@ -112,7 +112,7 @@ flowchart LR
 | build | `Builder(hardware).build(lowering)`, which makes each node with `OpFactory(hardware).make(op)` | the hardware: one builder and one op factory per card |
 | encode, solve, read back | `family_for(solver, hardware)` | the solver and the hardware |
 | check | `check_decisions(graph, hardware)` | the hardware |
-| apply | `apply_plan(lowering)`, the `ApplyPlan` the builder returned | nothing: it holds what the builder saw |
+| apply | `apply_plan(graph, lowering)` | nothing: one free function, independent of the builder |
 
 With two cards (`SPYRE_V1`, `SPYRE_V2`) and two solver families (CP-SAT through OR-Tools,
 and SA) there are two builders and four ways to encode and solve. The SOG type is the
@@ -127,13 +127,13 @@ signature of every pre-scheduling pass, so it goes in the pass list where
 ```python
 def plan_allocation(lowering: GraphLowering) -> None:
     hardware = HARDWARE[config.hardware]
-    graph, apply_plan = Builder(hardware).build(lowering)
+    graph = Builder(hardware).build(lowering)
     solved = optimize(graph, hardware, family_for(config.layout_solver, hardware),
                       SolveSettings.from_config())
     if not solved:
         plan_nothing(lowering, graph)
         return
-    apply_plan(lowering)
+    apply_plan(graph, lowering)
 ```
 
 - `config` is torch-spyre's config module, as in every other pass, so it is not an
@@ -142,11 +142,17 @@ def plan_allocation(lowering: GraphLowering) -> None:
   other pass does. "Planned" means what the allocator leaves behind today: the inserted
   step ops, each op's work division, and each `FixedTiledLayout`'s `allocation` and
   `lx_view`.
-- **`ApplyPlan` is the in-place functor.** `Builder.build` returns it with the graph. It
-  holds the solved graph and the map from each node's name to the IR op it came from,
-  which the builder made anyway. Calling it first asserts that the `GraphLowering`'s op
-  names and order are the ones the builder saw, then writes every decision in place and
-  returns `None`. It is the only writer of the `GraphLowering`.
+- **`apply_plan(graph, lowering) -> None` is a free function with no state.** It does
+  not know the builder, and the builder does not make it. Its result depends only on its
+  two arguments: the solved graph and the `GraphLowering`. Its one effect is writing
+  the plan into the `GraphLowering`, and it is the only writer of it.
+  - It finds each node's IR op by the node's `name`, the op's buffer name, through the
+    `GraphLowering`'s own lookup (`name_to_op` and the flat view of
+    `graph.operations`). It keeps no map from the builder.
+  - It first asserts that the `GraphLowering`'s leaf op names, in order, equal the
+    graph's node names, so a graph built from another lowering, or one a pass changed
+    since, is refused.
+  - Tests call it on a hand-built graph and a small lowering, with no builder.
 - `SolveSettings` is a dataclass holding the time limit, the workers and opt-in
   determinism.
 
@@ -207,7 +213,7 @@ advocate would, and then the reply.
    `GraphLowering`: inserted ops, `iteration_space_ownership`, `layout.allocation`,
    `layout.lx_view`, tilings that add ops after the solve. That is `_push_allocation`,
    `commit_divisions`, `commit_lx_views`, `apply_tilings` and `GraphEditor` today, and
-   `ApplyPlan` must do all of it again from a different source, with a name lookup on every
+   `apply_plan` must do all of it again from a different source, with a name lookup on every
    node. The direct approach writes each decision where codegen reads it.
 3. **The rules are already written against `ComputedBuffer`.**
    `collect_work_division_constraints` runs sixteen functions over the op, and
@@ -231,7 +237,7 @@ advocate would, and then the reply.
    several untyped ones.
 2. **The `GraphLowering` stays untouched until a plan is checked.** `scratchpad_planning`
    depends today on a failed solve leaving the graph unchanged, so the greedy re-plan can
-   run. With the SOG that holds by construction: only `ApplyPlan` writes.
+   run. With the SOG that holds by construction: only `apply_plan` writes.
 3. **A solver-free check needs a plan it can read without the solver.** Decisions written
    onto ops are judged by whoever wrote them. Decisions on the SOG are judged the same way
    whichever family produced them, and tests build a graph by hand with no torch graph.
@@ -245,8 +251,8 @@ SOG is kept thin:
 
 - The builder calls the helpers the passes call (`op_read_writes`,
   `device_coordinates`, `indirect_forbidden_split_syms`) and never re-implements them.
-- A node keeps its op's buffer name, and `ApplyPlan` resolves by name. It first asserts
-  that the `GraphLowering`'s op names and order are the ones the builder saw.
+- A node keeps its op's buffer name, and `apply_plan` resolves by name. It first asserts
+  that the `GraphLowering`'s op names and order are the graph's.
 - Build, solve and apply run inside one pass, so no other pass can run in between.
 - Phase 1 is the drift test: `check_decisions` runs over the plans today's allocator
   commits, and a fact the builder copied wrongly shows up as a report.
@@ -786,7 +792,7 @@ A step writes two things, and it records both:
 
 A node's own view is the one its `work_split` gives. Today that view is
 `FixedTiledLayout.lx_view`; the SOG keeps it in a separate field so that nothing writes
-the `GraphLowering`'s layout objects before `ApplyPlan`, which sets `lx_view` from it.
+the `GraphLowering`'s layout objects before `apply_plan`, which sets `lx_view` from it.
 
 An edge's read layout and read view are the last step's, or the producer's when the
 edge has no steps. The consumer's in-port facts are derived from that read layout, so a
@@ -795,7 +801,7 @@ step that changes the layout changes them.
 A step that changes nothing is not a step: each kind changes exactly the parts its
 `STEP_KINDS` row names and keeps the rest of its input, and `check_decisions` checks
 that. Each step also has its own footprint, residency and offset, so placement treats
-it like a node. `ApplyPlan` lowers a step to an op whose layout is the step's `layout`, as
+it like a node. `apply_plan` lowers a step to an op whose layout is the step's `layout`, as
 `insert_restickify` gives the restickify op it inserts its own `FixedTiledLayout`
 today.
 
@@ -930,7 +936,7 @@ sequenceDiagram
     participant C as CostModel
     participant IR as GraphLowering
 
-    P->>G: Builder(hardware).build(lowering): nodes through OpFactory(hardware), edges, fixed values, ApplyPlan
+    P->>G: Builder(hardware).build(lowering): nodes through OpFactory(hardware), edges, fixed values
     P->>F: encode(graph), family from config and hardware
     F->>F: op level: table, residency rules, sticks, each node's flags
     F->>F: edge and op-op level: restickify, relayout, copy-out, cuts, in-place overwrite
@@ -949,7 +955,7 @@ sequenceDiagram
     P->>F: read_back(solution, graph)
     F->>G: decode splits, layouts, residency, offsets, steps, cuts, in-place overwrite
     P->>P: check_decisions(graph, hardware): every rule, no solver
-    P->>IR: apply_plan(lowering): in place, insert steps in order, divisions, offsets
+    P->>IR: apply_plan(graph, lowering): in place, insert steps in order, divisions, offsets
 ```
 
 ### Restrictions
@@ -1070,7 +1076,7 @@ Data edges carry no restrictions.
 
 | topic | decision |
 |---|---|
-| Entry point | `plan_allocation(lowering: GraphLowering) -> None`, a pre-scheduling pass with the usual signature. It builds the SOG, solves, checks and applies in place. Only the builder reads the `GraphLowering`, and only the `ApplyPlan` functor the builder returns writes it. Planning directly on the `GraphLowering` was considered and rejected; see "Alternative considered". |
+| Entry point | `plan_allocation(lowering: GraphLowering) -> None`, a pre-scheduling pass with the usual signature. It builds the SOG, solves, checks and applies in place. Only the builder reads the `GraphLowering`, and only `apply_plan(graph, lowering)`, a free function independent of the builder, writes it. Planning directly on the `GraphLowering` was considered and rejected; see "Alternative considered". |
 | Hardware | One frozen `Hardware` per accelerator card: sizes, formats, rules, steps, optimizations, cost model. Chosen from config, so it is in the FX graph cache key. It is passed to the builder, the family and the check, and the graph does not hold it. A card that shares rules with another is derived from it with `dataclasses.replace` and flag arithmetic. Different cards in one program are future work. |
 | Builder and op factory | `Builder(hardware)` reads the `GraphLowering` and returns the SOG. It makes each node with `OpFactory(hardware).make(op)`, which goes straight from the IR op to a node class: it tries the card's classes, most specific first, and makes the first whose `matches(op)` holds through its `from_ir`. There is no op-kind enum. A card-specific class (a V2 matmul, say) subclasses the shared one and takes its place in the card's tuple. The first implementation has one card and only the shared classes. |
 | Node types | `OpNode` is an abstract dataclass with the fields every node has. `InputNode` and the abstract `ComputeNode` derive from it, and one leaf dataclass per op kind derives from `ComputeNode`, adding its ports and only the fields its restrictions read (`MatmulNode.k` and `.n`). A gather and a scatter are separate types. A type's restrictions are its `RESTRICTIONS` class attribute. A card whose op differs gets a subclass, chosen by its op factory, so every class a card uses is visible in one table row. |
@@ -1178,7 +1184,6 @@ and either justified or fixed.
   - `fixed_tiling`: `for_each_tile` loops and span-overflow tiling;
   - `fixed_in_place`: loop-carry updates;
   - `fixed_deferred_write`: `validated_drain_plans`.
-- It returns the graph and its `ApplyPlan`.
 - The fixed sticks keep Phases 1–2 at parity: `apply_plan` then never changes a layout,
   and Stage 11 lifts them.
 - Build from the allocator's full record list, never from a solver's filtered view.
@@ -1301,8 +1306,8 @@ and either justified or fixed.
 
 **Stage 9. `plan_allocation` and `optimize`.**
 - `plan_allocation(lowering)` builds the graph and calls `optimize`, which runs
-  encode → solve, then `read_back` → `check_decisions`; the `ApplyPlan` then plans the
-  `GraphLowering` in place. Until Stage 10, `ApplyPlan` calls today's
+  encode → solve, then `read_back` → `check_decisions`; `apply_plan` then plans the
+  `GraphLowering` in place. Until Stage 10, `apply_plan` calls today's
   `_push_allocation` path.
 - **A solve with no plan**, proven infeasible or out of time, warns with the reason and
   the user-fixed values and calls `plan_nothing`: every buffer in HBM, deferred ops
@@ -1318,12 +1323,12 @@ and either justified or fixed.
 ### Phase 3: apply, sticks in the solve, switch-over
 
 **Stage 10. Apply.**
-- `ApplyPlan.__call__(lowering)` first asserts that the `GraphLowering`'s op names and order
-  are the ones the builder saw. It then inserts each edge's steps in canonical order
+- `apply_plan(graph, lowering)` first asserts that the `GraphLowering`'s leaf op names,
+  in order, equal the graph's node names. It then inserts each edge's steps in canonical order
   (pinned steps already exist), commits divisions, LX views and offsets through
   `GraphEditor`, in place. This replaces `_push_allocation`,
   `commit_divisions` and `commit_lx_views`.
-- `LxContextSwitchingPass` runs after `ApplyPlan`, unchanged.
+- `LxContextSwitchingPass` runs after `apply_plan`, unchanged.
 
 **Stage 11. Sticks in the solve.**
 - Clear the Stage 2 fixed sticks, except graph inputs and pre-pass restickifies. The
@@ -1334,7 +1339,7 @@ and either justified or fixed.
   - **a design, made before the stage starts, for the passes between stick choice and
     planning**: restickify insertion, EA shuffle, the indirect-access layout and the
     padding inserts depend on the stick, and run before the solve today. Either they
-    run again after `ApplyPlan`, or the solve models what they do (see "How far this
+    run again after `apply_plan`, or the solve models what they do (see "How far this
     is from replacing the other pre-scheduling passes");
   - `propagate_layouts` accepts a stick decided by the solve;
   - codegen accepts layouts decided after LX planning;
