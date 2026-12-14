@@ -131,11 +131,8 @@ signature of every pre-scheduling pass, so it goes in the pass list where
 def plan_allocation(lowering: GraphLowering) -> None:
     hardware = HARDWARE[config.hardware]
     graph = Builder(hardware).build(lowering)
-    solved = optimize(graph, hardware, family_for(config.layout_solver, hardware),
-                      SolveSettings.from_config())
-    if not solved:
-        plan_nothing(lowering, graph)
-        return
+    optimize(graph, hardware, family_for(config.layout_solver, hardware),
+             SolveSettings.from_config())   # raises InfeasiblePlan
     apply_plan(graph, lowering)
 ```
 
@@ -159,18 +156,32 @@ def plan_allocation(lowering: GraphLowering) -> None:
 - `SolveSettings` is a dataclass holding the time limit, the workers and opt-in
   determinism.
 
-**There is no fallback solver.** When the solve gives no plan, because the model is
-proven infeasible or the time ran out first, the LX plan fails, not the compile:
+**A solve with no plan.** The two ways a solve ends without a plan are different
+things, and are handled differently:
 
-- `optimize` returns `False`, and nothing is decoded or applied.
-- A warning names the reason and every op that carries a user hint
-  (`spyre_hint(work_div=...)`), so the user can see which hints to relax.
-- `plan_nothing` leaves every buffer in HBM, which is always a correct program, just a
-  slower one. It also divides the ops `defer_work_division` left for the solve
-  (`divide_deferred_ops`), so no op reaches codegen undivided.
+- **Proven infeasible is an error.** Keeping every buffer in HBM is always a choice
+  the model allows, so infeasibility never comes from LX capacity. It comes from a
+  pinned decision that breaks a rule that holds wherever the data lives, such as a hint
+  that splits a padded reduction. No plan, an all-HBM one included, can meet the
+  constraints, so `optimize` raises `InfeasiblePlan` and the compile fails. The error
+  names the reason and every op that carries a user hint (`spyre_hint(work_div=...)`):
+  a conflict among user hints is a request the card cannot meet, and one among pins
+  that passes set (`plan_sharded_hbm`, span floors) is a compiler bug.
+- **Out of time before any plan is found: SA.** When CP-SAT ends `UNKNOWN`, with no
+  plan and no proof, `optimize` solves the same graph with `SAFamily`, logs a warning
+  that it did, and goes on. SA always returns a legal plan: it starts from a legal seed
+  state and its packer spills what does not fit. Its domains come from the same rules,
+  so an SA solve that finds no legal division for an op is the infeasible case and
+  raises. Under `SolveSettings(deterministic=True)` the CP-SAT budget is deterministic
+  time, so whether the fallback runs is deterministic too. A CP-SAT solve that ends
+  `FEASIBLE` keeps its plan; that is not a fallback.
+- **Either way the plan goes through `read_back`, `check_decisions` and `apply_plan`**
+  like any other. In the test suites the fallback fails the test (see "Coverage of
+  real graphs" under "Stages"), so CI never relies on it unnoticed.
 
-Today's greedy re-plan in `scratchpad_planning` stays while the old path is the default
-and goes in Stage 9a. SA stays as a family a user can select; it is not a fallback.
+There is no all-HBM plan (`plan_nothing`): it would either be unneeded, after a
+timeout, or emit a program that breaks the rule the solve proved unmeetable. Today's
+greedy re-plan in `scratchpad_planning` goes in Stage 9a.
 
 ### Alternative considered: planning directly on the `GraphLowering`
 
@@ -1001,9 +1012,10 @@ sequenceDiagram
     P->>F: solve(encoding, settings)
     F->>F: solve and place (natively or by packing)
     F-->>P: solution: status, objective, offsets
-    alt no plan: proven infeasible, or out of time
-        P->>P: warn naming the ops with user hints
-        P->>IR: plan_nothing: all buffers in HBM, deferred ops divided
+    alt proven infeasible
+        P->>P: raise InfeasiblePlan naming the ops with user hints
+    else out of time, no plan
+        P->>F: warn, then solve the same graph with SAFamily
     end
     P->>F: read_back(solution, graph)
     F->>G: decode splits, layouts, residency, offsets, steps, cuts, in-place overwrite
@@ -1155,7 +1167,7 @@ Data edges carry no restrictions.
 | Families | One object per family encodes, solves and reads back; there is no separate encoder or backend; models share only the `Encoding` protocol. `family_for(solver, hardware)` makes it for a card. The solver is chosen from config, so the choice is in the FX graph cache key, never from the environment. OR-Tools and SA are built here, each encoding into its own model, `OrToolsModel` or `AnnealModel`, which implements the `Encoding` protocol; CPMpy is future work. |
 | Pins | A decision is an optional field on its node or edge: `None` for the solve to decide, set by the builder at construction when it is pinned (`resident: bool \| None = None`, `resident=True`). There is no pin record, pin kind or wrapper type. The encoder makes a set field a constant, and `read_back` fills only `None` fields. The encoder's provenance records which fields arrived set. Values the encoder fixes to cut its search stay in the family's model. A value the builder pins must never be infeasible. |
 | LX deferred write | A value kept in LX and written to HBM once, later: an output clone, a carry drained after its loop, a collective's staged operand. Not a solve axis in the first implementation. The ones the allocator plans today (`validated_drain_plans`) reach the graph as a `deferred_write` the builder sets, and `_stage_collective_outputs` stays a completion step after the solve. |
-| Failure | There is no fallback solver. When the solve gives no plan, proven infeasible or out of time, the LX plan fails and the compile goes on: a warning names the reason and the ops with user hints, every buffer stays in HBM, and the ops left for the solve are divided as the work-division passes would have. A failed check raises `RuleViolation`, because it means a bug. |
+| Failure | A model proven infeasible is an error: no plan, all-HBM included, meets the constraints, so the compile fails with `InfeasiblePlan` naming the reason and the ops with user hints. A CP-SAT solve that runs out of time with no plan falls back to `SAFamily` on the same graph, with a warning; SA always returns a legal plan. There is no all-HBM plan (`plan_nothing`). A failed check raises `RuleViolation`, because it means a bug. |
 | Decisions | They live in the solution. `read_back` decodes them onto the graph only from a plan, and `apply_plan` lowers from the graph. |
 | Determinism | Opt-in. `SolveSettings(deterministic=True)` budgets by deterministic time with a fixed seed and interleaved search. Otherwise speed wins. |
 | Loops | A `for_each_tile` loop reaches planning as a `LoopNode`. The builder reads the flat view of its body, and each body node records its `loop_path`. The builder sets each member's `tiling`, `in_place = True` on each carry update's edge into the storage, and `deferred_write` for a planned drain. The solve never re-tiles a loop. |
@@ -1217,9 +1229,10 @@ suites cover only some of the graphs a plan change would hit:
 **Coverage of real graphs.** The builder, from Stage 2, runs on every compile, so it must
 accept every op CI's suites produce. The test suites run it strictly, through a
 `conftest.py` fixture: an op no node class matches, or a report from `check_decisions`,
-fails the test. In production the same event logs a warning naming the op and the plan
-falls back to `plan_nothing` for that graph. A node class for a new op therefore lands
-with, or before, the first test that produces the op.
+fails the test, and so does a fallback to SA. In production an unmatched op logs a
+warning naming it and becomes an opaque node: kept in HBM, divided by the work-division
+pass, every decision pinned, so the rest of the graph is still planned. A node class for
+a new op therefore lands with, or before, the first test that produces the op.
 
 ### Phase 1: the graph on the production path
 
@@ -1434,11 +1447,13 @@ the old reader:
 
 **Stage 9. Collapse the allocator.** Three PRs, in order:
 - **9a. Drop the solvers no family uses, and the greedy re-plan.** Deleted:
-  `GreedyLayoutSolver`, `ExhaustiveSearchSolver` and the `SolveError` re-plan in `scratchpad_planning`. A solve
-  with no plan, proven infeasible or out of time, now warns with the reason and the ops
-  with user hints and calls `plan_nothing` (every buffer in HBM, deferred ops divided).
-  Before the PR, measure on the zoo how often a solve ends with no plan today, since the
-  greedy re-plan no longer catches it, and put the count in the PR.
+  `GreedyLayoutSolver`, `ExhaustiveSearchSolver` and the `SolveError` re-plan in
+  `scratchpad_planning`. A model proven infeasible now raises `InfeasiblePlan`, naming
+  the reason and the ops with user hints; a CP-SAT solve out of time with no plan falls
+  back to `SAFamily` (see "A solve with no plan"). Before the PR, count on the zoo the
+  solves that end with no plan today, split into proven infeasible and out of time, and
+  put the counts in the PR: every infeasible one needs an issue (a hint the card cannot
+  meet, or a bug in a pass's pins) before this PR turns it into a compile error.
 - **9b. Placement-only planning is the co-optimizing model with every division
   pinned.** `MemoryPlanSolver`, `CoreDivisionLayoutSolver`, `FirstFitLayoutSolver`,
   `BestFitLayoutSolver` and `SimulatedAnnealingLayoutSolver` are deleted; first-fit
@@ -1459,9 +1474,8 @@ is not carried over.
 - **10a. The design for the passes between stick choice and planning**, reviewed
   before any code: restickify insertion, EA shuffle, the indirect-access layout and the
   padding inserts depend on the stick and run before the solve today. Either they run
-  again after `apply_plan`, or the solve models what they do. It also settles what
-  `plan_nothing` uses for sticks when the solve gives no plan (today's `propagate_layouts`
-  choice, read from the same `stick_tables`).
+  again after `apply_plan`, or the solve models what they do. SA chooses sticks as
+  CP-SAT does, so the timeout fallback needs no sticks from elsewhere.
 - **10b. Those passes driven by the graph, at parity.** The passes the design moves run
   from each node's `stick` instead of from the layout `propagate_layouts` wrote. Sticks
   are still pinned, so this PR is proven by parity like Phase 2.
@@ -1476,8 +1490,8 @@ is not carried over.
   model, since it is the first to need them. In OR-Tools a stick is a variable; in SA it joins
   each node's domain. Graph inputs keep their arrival stick.
 - **10e. Delete what the solve replaced.** When every class is open,
-  `elide_proven_read_copies` is deleted, and `propagate_layouts` keeps only the choice
-  `plan_nothing` needs.
+  `elide_proven_read_copies` is deleted, and `propagate_layouts` no longer chooses
+  sticks for ops.
 - **Exit:** the stick rules exist once, in the flags; the solve decides sticks and step
   order on every compile by default.
 
@@ -1506,7 +1520,7 @@ descriptions and the families without changing them.
   fields arrived pinned. Passed to `mus` or `optimal_mus` with the pins as the soft
   constraints and rules
   as the hard ones, they name the smallest set of user hints that conflict, instead of
-  the warning listing every hint. `quickxplain` takes the pins in preference
+  the `InfeasiblePlan` error listing every hint. `quickxplain` takes the pins in preference
   order and returns the preferred conflict, the one built from the earliest it can use.
   With pins from user hints listed first and internal ones after, its explanation names user hints
   wherever a conflict made of them exists. `mcs` gives the fewest hints to drop, and
