@@ -1,12 +1,93 @@
 # Stage 10a: sticks in the solve, and the passes between stick choice and planning
 
-Status: design for review. No product code. Code read at spectre-ns/torch-spyre
+Status: revised 2026-12-18 after the reviewer's decision (section 0). No product code.
+Code read at spectre-ns/torch-spyre
 [83bc8c88](https://github.com/spectre-ns/torch-spyre/tree/83bc8c88e5945f2e68ea8399cb82503f5180fecc/torch_spyre)
 (branch `lx-allocator-10a-design-base`, stage 8 of the LX allocator stack); `file:line`
 refer to that tree. "Unverified" marks what I read but could not run (no card, no pod,
 no pytest here).
 
-## 0. Summary
+## 0. Decision (2026-12-18) and what Stage 10 now is
+
+The reviewer decided the scope:
+
+> For stage 10 I want to retain the beam search and inject the decided restickification
+> and layouts using the same pinning strategy as directives. I don't want to change
+> behavior.
+
+So Stage 10 does not open the stick. The beam search stays and still chooses every op's
+layout, and the passes after it still insert restickifies. What changes is how those
+decisions reach the passes and the solve. Each decision is recorded once, as a
+**directive**. The optimization graph carries the directives as **pinned** choices, the
+way 9c carries every division as a pinned one-entry menu (`DivisionMenus(pin_all=True)`,
+`DivisionPins`). No plan, layout, restickify or generated kernel changes. Every PR
+proves parity.
+
+What follows from that:
+
+- **Directives.**
+  - A `LayoutDirective` per op: the layout the beam kept, after the nonstick reorder.
+    It is today's `op.layout` once `finalize_layouts` commits it.
+  - A `RestickifyDirective` per edge that needs one: the consumer, the argument, the
+    source layout and the target layout. It is what `graph.restickify_plan`
+    (`RestickifyArgInfo`, `insert_restickify.py:219`) holds today.
+  - `finalize_layouts` produces both kinds. `insert_restickify`,
+    `validate_no_restickify_on_mutation_targets` and the restickify padding read them
+    instead of `restickify_plan`.
+- **Pinned in the graph.**
+  - The builder reads the directives into the graph. An `OpNode` gets
+    `candidates = (kept,)` with `choice = 0` and a pin reason ("beam search"). The
+    pin follows the `DivisionPins.reason` pattern, so a later stage could open a class
+    of nodes by giving it more than one candidate without changing the structure.
+  - A restickify the directive names is a `Restickify` step with `pinned=True`, as
+    today.
+  - Neither solver family gets a new variable. A one-entry menu is a constant.
+- **Checked.** `check_decisions` gains three checks:
+  - `_stick_is_a_candidate`: each node's layout is its pinned candidate.
+  - `_edge_option_is_taken`: each restickify step matches a directive, and each
+    directive has its step.
+  - `_no_unplanned_ops`: no op appears that the directives do not explain.
+
+  A lowering that drifts from its directives then fails loudly in CI.
+- **Out of scope.** The open region, conditional steps, product menus and growth
+  bounds are out (sections 3.1, 3.3, 3.4 and 5.3). So are the stick-cost term,
+  10c to 10e, and the measurements of section 9. The pass inventory (section 2), the
+  per-pass disposition (section 3, read with every node pinned) and the
+  table-correction argument (section 6) still hold. The rest is kept for the record,
+  in case a later stage revisits opening the stick.
+
+### 0.1 PRs as decided
+
+Each PR is under 1000 lines, merges alone and changes no behaviour. "Parity" below
+means three things on the zoo and in CI:
+- the `format_operations` dump after the restickify passes is byte-identical;
+- the LX plan is identical;
+- `test_frontend_work_bounds` stays within its bounds.
+
+| PR | content | proof | est. lines |
+|---|---|---|---|
+| 10b-1 | `LayoutDirective` and `RestickifyDirective`; `finalize_layouts` records them next to `restickify_plan`; the builder reads them as pinned `OpNode` candidates and pinned steps; `_stick_is_a_candidate`, `_edge_option_is_taken` | parity; both checks silent on unit, device and zoo graphs | 600 |
+| 10b-2 | `insert_restickify`, `validate_no_restickify_on_mutation_targets` and `insert_post_mutation_restickify` read the directives; `graph.restickify_plan` and the `op._restickify_plan` side channel are removed; `_no_unplanned_ops` | parity | 700 |
+| 10b-3 | restickify padding as a pure function of (source layout, target layout, read dep), called from the directive; the inline arithmetic in `_pad_restickify_input/output` moves into it | parity: padded layouts identical op by op | 900, split input/output side if over |
+| 10b-4 | the other stick-dependent passes in rows 7, 9, 11 and 13 (EA shuffle, indirect-access layout, post-mutation restickify, staggered-EA padding) record what they decided as directives too, so the graph names every pin's reason | parity | 600 |
+
+10b-3 and 10b-4 are optional. They are worth doing only if you want every stick
+decision expressed as a directive. Stopping after 10b-2 leaves nothing half-done.
+
+### 0.2 Questions
+
+- D1. Is "directive" the data record above, made by `finalize_layouts` and read by the
+  passes and the builder? Or did you mean the solve hands the decisions back and
+  `apply_plan` applies them? The second needs restickify insertion after the solve,
+  which section 4 shows is a behaviour change at the plan level unless the solve
+  already models every restickify as pinned. It does today.
+- D2. Do you want 10b-3 (padding as a pure function) and 10b-4 (directives for the
+  other stick passes), or stop at 10b-2?
+- D3. Section 8 questions Q1, Q2, Q4, Q8 and Q9 are moot. Q5 and Q6 are answered by
+  "pinned": outputs are pinned, and there is no open region to fall back from. Q7
+  and Q10 still apply: Q10 becomes an assertion in 10b-1.
+
+## 0a. Original summary (open-stick design, out of scope)
 
 Today the stick (the host dim that runs along the 128-byte stick) of every op is chosen
 by a beam search over restickify bytes (`optimize_restickify.py:743`, `BEAM_WIDTH = 200`
@@ -438,7 +519,7 @@ The exit line "the stick rules exist once, in the flags" is then met by step 1 f
 duration: they exist once, in propagation, named by the flags. Q3 asks whether that
 is enough.
 
-## 7. PRs
+## 7. PRs of the open-stick design (not planned; see 0.1)
 
 Each PR is on when it merges, under 1000 changed lines (added + deleted, tests and
 moves), merges alone, keeps today's choice feasible. Line counts are estimates from the
@@ -469,7 +550,7 @@ stays, which is acceptable. Note that the beam stays as the producer of `kept`
 choices; deleting it needs the solve to choose a kept choice without a beam, which is
 not proposed.
 
-## 8. Open questions for the reviewer
+## 8. Open questions of the open-stick design (see 0.2, D3)
 
 | # | question | recommended answer |
 |---|---|---|
@@ -484,7 +565,7 @@ not proposed.
 | Q9 | Detached trial ops for the menus of a not-yet-existing restickify: build an unregistered `ComputedBuffer` (`lower_restickify` registers into `V.graph`, `lowering.py:2375`; `_create_restickify_node`, `insert_restickify.py:241`) | A spike before 10d-1: construct the op without `realize()`, extract read/writes, build the menu. If not possible, restickify steps get a single fixed division (the default from `work_distribution`) in 10d-1 and get menus later. Unverified |
 | Q10 | `propagate_mutation_layouts` takes candidate 0 after planning. Can that disagree with the target's layout? | Unverified. Add an assertion in 10b-1 (read-only) and look at CI |
 
-## 9. Cheap measurements before 10c and 10d
+## 9. Cheap measurements before 10c and 10d (not planned)
 
 All use existing switches; the only new code is a throwaway script. None needs a
 change to the product.
